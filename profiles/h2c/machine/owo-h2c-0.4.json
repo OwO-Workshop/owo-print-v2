@@ -1,0 +1,15 @@
+{
+  "type": "machine",
+  "name": "OwO H2C 0.4 nozzle",
+  "inherits": "Bambu Lab H2C 0.4 nozzle",
+  "from": "User",
+  "instantiation": "true",
+  "printer_settings_id": "OwO H2C 0.4 nozzle",
+  "printer_model": "Bambu Lab H2C",
+  "printer_variant": "0.4",
+  "nozzle_diameter": ["0.4", "0.4"],
+  "printable_area": ["0x0", "330x0", "330x320", "0x320"],
+  "printable_height": "325",
+  "extruder_printable_area": ["0x0,325x0,325x320,0x320", "25x0,330x0,330x320,25x320"],
+  "extruder_printable_height": ["320", "325"]
+}

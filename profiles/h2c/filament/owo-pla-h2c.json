@@ -1,0 +1,10 @@
+{
+  "type": "filament",
+  "name": "OwO PLA @H2C",
+  "inherits": "Bambu PLA Basic @BBL H2C",
+  "from": "User",
+  "instantiation": "true",
+  "compatible_printers": ["Bambu Lab H2C 0.4 nozzle"],
+  "filament_colour": ["#00AE42"],
+  "filament_settings_id": ["OwO PLA @H2C"]
+}

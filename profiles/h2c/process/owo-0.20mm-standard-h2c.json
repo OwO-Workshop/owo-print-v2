@@ -1,0 +1,9 @@
+{
+  "type": "process",
+  "name": "OwO 0.20mm Standard @H2C",
+  "inherits": "0.20mm Standard @BBL H2C",
+  "from": "User",
+  "instantiation": "true",
+  "compatible_printers": ["Bambu Lab H2C 0.4 nozzle"],
+  "print_settings_id": "OwO 0.20mm Standard @H2C"
+}
