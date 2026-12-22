@@ -59,21 +59,26 @@ impl TempCaps {
     /// Returns the heater ceilings for `model`; unknown models get the conservative caps.
     #[must_use]
     pub fn for_model(model: &PrinterModel) -> Self {
-        let (nozzle_c, chamber_c) = match model {
-            PrinterModel::H2C | PrinterModel::H2D => (350, 65),
-            PrinterModel::X1E => (300, 65),
-            PrinterModel::X1C
-            | PrinterModel::P1S
-            | PrinterModel::P1P
-            | PrinterModel::A1
-            | PrinterModel::A1Mini
-            | PrinterModel::Unknown(_) => (300, 0),
+        let (nozzle_c, bed_c, chamber_c) = match model {
+            PrinterModel::H2C | PrinterModel::H2D => (350, 120, 65),
+            PrinterModel::X1E => (300, 120, 65),
+            PrinterModel::X1C => (300, 120, 0),
+            PrinterModel::P1S | PrinterModel::P1P | PrinterModel::A1 | PrinterModel::Unknown(_) => {
+                (300, 100, 0)
+            }
+            PrinterModel::A1Mini => (300, 80, 0),
         };
         Self {
             nozzle_c,
-            bed_c: 120,
+            bed_c,
             chamber_c,
         }
+    }
+
+    /// Parses a model identifier string and returns its per-model heater ceilings.
+    #[must_use]
+    pub fn for_model_name(raw: &str) -> Self {
+        Self::for_model(&PrinterModel::parse(raw))
     }
 
     /// Validates a nozzle target against `0..=nozzle_c`, returning it as whole degrees.
@@ -264,6 +269,40 @@ mod tests {
         assert!(filter.validate_lines(&["M104 S360".to_owned()], &caps).is_err());
         assert!(filter.validate_lines(&["M303 S200".to_owned()], &caps).is_err());
         assert!(filter.validate_lines(&["G28 ; comment".to_owned()], &caps).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn per_model_temp_caps_cover_all_known_and_unknown_models() -> Result<(), PrintError> {
+        let h2d = TempCaps::for_model(&PrinterModel::H2D);
+        assert_eq!((h2d.nozzle_c, h2d.bed_c, h2d.chamber_c), (350, 120, 65));
+
+        let x1e = TempCaps::for_model(&PrinterModel::X1E);
+        assert_eq!((x1e.nozzle_c, x1e.bed_c, x1e.chamber_c), (300, 120, 65));
+
+        let x1c = TempCaps::for_model(&PrinterModel::X1C);
+        assert_eq!((x1c.nozzle_c, x1c.bed_c, x1c.chamber_c), (300, 120, 0));
+        assert!(x1c.validate_nozzle(310.0).is_err());
+        assert!(x1c.validate_chamber(40.0).is_err());
+
+        let p1s = TempCaps::for_model(&PrinterModel::P1S);
+        assert_eq!((p1s.nozzle_c, p1s.bed_c, p1s.chamber_c), (300, 100, 0));
+        assert!(p1s.validate_bed(110.0).is_err());
+
+        let a1_mini = TempCaps::for_model(&PrinterModel::A1Mini);
+        assert_eq!(
+            (a1_mini.nozzle_c, a1_mini.bed_c, a1_mini.chamber_c),
+            (300, 80, 0)
+        );
+        assert!(a1_mini.validate_bed(85.0).is_err());
+        assert_eq!(a1_mini.validate_bed(80.0)?, 80);
+
+        let unknown = TempCaps::for_model_name("custom-model");
+        assert_eq!(
+            (unknown.nozzle_c, unknown.bed_c, unknown.chamber_c),
+            (300, 100, 0)
+        );
+        assert_eq!(TempCaps::for_model_name("bambu-h2c"), TempCaps::for_model(&PrinterModel::H2C));
         Ok(())
     }
 }

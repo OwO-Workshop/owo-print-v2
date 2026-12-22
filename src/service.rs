@@ -4,9 +4,14 @@
 //! and `PrintService` action dispatcher for `owo-printd`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -21,8 +26,16 @@ use crate::core::safety::TempCaps;
 use crate::models::ModelLibrary;
 use crate::shm_camera::ShmCameraWriter;
 use crate::slicer::{
-    SliceRequest, SlicerBackend, TraySource, loaded_trays, match_tray_by_color,
+    InspectLimits, InspectOptions, LoadedTray, MAX_ARCHIVE_FILE_BYTES, PartFilament,
+    ProjectSettingsSummary, SLICE_GCODE_FORBIDDEN_COMMANDS, SliceRequest, SlicedArchiveManifest,
+    SlicedPlateManifest, SlicerBackend, SlotMappingPlan, TraySource, build_objects,
+    canonicalize_output_path, inspect_3mf_reader, inspect_plate_gcode_safety_reader, loaded_trays,
+    match_tray_by_color, model_settings_config, plan_filament_slots, plate_filaments,
+    seed_default_h2c_presets, seed_h2c_presets, stage_with_model_settings,
+    topology_from_telemetry, unique_slice_output_path,
 };
+
+static STAGED_MODEL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical `owod` service identifier.
 pub const PRINT_SERVICE_ID: &str = "print";
@@ -187,7 +200,9 @@ pub fn print_ability_manifest() -> AbilityManifest {
                     "printer_id": { "type": "string" },
                     "color": { "type": "string" },
                     "material": { "type": "string" },
-                    "output_path": { "type": "string" }
+                    "output_path": { "type": "string" },
+                    "use_ams": { "type": "boolean" },
+                    "part_filaments": { "type": "array", "items": { "type": "string" } }
                 }),
                 &["model"],
             ),
@@ -434,6 +449,20 @@ pub struct PrinterEntry {
     pub backend: Arc<dyn PrinterBackend>,
 }
 
+impl PrinterEntry {
+    /// Parses `self.model` into a typed [`PrinterModel`].
+    #[must_use]
+    pub fn parsed_model(&self) -> PrinterModel {
+        PrinterModel::parse(&self.model)
+    }
+
+    /// Derives per-model hardware heater safety ceilings for this printer.
+    #[must_use]
+    pub fn temp_caps(&self) -> TempCaps {
+        TempCaps::for_model(&self.parsed_model())
+    }
+}
+
 /// Core `owo-printd` service handling all 13 `AbilityManifest` actions.
 pub struct PrintService {
     printers: BTreeMap<String, PrinterEntry>,
@@ -441,7 +470,6 @@ pub struct PrintService {
     models: ModelLibrary,
     slicer: Option<Arc<dyn SlicerBackend>>,
     profiles_dir: Option<PathBuf>,
-    temp_caps: TempCaps,
     shm_camera: Option<Arc<ShmCameraWriter>>,
 }
 
@@ -455,7 +483,6 @@ impl PrintService {
             models,
             slicer: None,
             profiles_dir: None,
-            temp_caps: TempCaps::for_model(&PrinterModel::H2C),
             shm_camera: None,
         }
     }
@@ -636,6 +663,45 @@ impl PrintService {
         Ok(out)
     }
 
+    fn resolve_optional_printer(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Option<&PrinterEntry>, ServiceError> {
+        if let Some(id) = args.get("printer_id").and_then(Value::as_str) {
+            return self
+                .printers
+                .get(id)
+                .map(Some)
+                .ok_or_else(|| ServiceError::NotFound(format!("unknown printer_id '{id}'")));
+        }
+        Ok(self
+            .default_printer_id
+            .as_deref()
+            .and_then(|id| self.printers.get(id))
+            .or_else(|| self.printers.values().next()))
+    }
+
+    fn resolve_slice_presets(
+        &self,
+        model: &PrinterModel,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ServiceError> {
+        if !matches!(model, PrinterModel::H2C) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let seeded = if let Some(ref dir) = self.profiles_dir {
+            let h2c_subdir = dir.join("h2c");
+            let root = if h2c_subdir.is_dir() {
+                h2c_subdir
+            } else {
+                dir.clone()
+            };
+            seed_h2c_presets(&root).map_err(|e| ServiceError::Failed(e.to_string()))?
+        } else {
+            seed_default_h2c_presets().map_err(|e| ServiceError::Failed(e.to_string()))?
+        };
+        Ok((vec![seeded.machine, seeded.process], vec![seeded.filament]))
+    }
+
     fn call_slice(&self, args: &Map<String, Value>) -> Result<Map<String, Value>, ServiceError> {
         let slicer = self
             .slicer
@@ -668,6 +734,17 @@ impl PrintService {
             }
         };
 
+        // Optional per-part filament overrides staged into a temporary .3mf via model_settings.rs.
+        let part_filaments = parse_part_filaments(args)?;
+        let staged_model_guard = if part_filaments.is_empty() {
+            None
+        } else {
+            Some(stage_part_filaments_3mf(&model_path, &part_filaments)?)
+        };
+        let effective_model_path = staged_model_guard
+            .as_ref()
+            .map_or_else(|| model_path.clone(), |g| g.path.clone());
+
         // Optional color hint resolved against the printer's loaded AMS/external trays.
         let color_hint = args
             .get("color")
@@ -679,42 +756,95 @@ impl PrintService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let use_ams_hint = parse_optional_bool(args, "use_ams")?;
 
-        let matched_tray = if let Some(color) = color_hint {
-            let entry = self.resolve_printer(args)?;
-            let telemetry = entry
-                .backend
-                .telemetry_receiver()
-                .borrow()
-                .clone()
-                .ok_or_else(|| {
-                    ServiceError::Failed("printer telemetry unavailable for color matching".to_owned())
-                })?;
-            let trays = loaded_trays(&telemetry, None)
+        let target_printer = if color_hint.is_some() {
+            Some(self.resolve_printer(args)?)
+        } else {
+            self.resolve_optional_printer(args)?
+        };
+        let target_model = target_printer
+            .map(PrinterEntry::parsed_model)
+            .unwrap_or(PrinterModel::H2C);
+        let live_telemetry = target_printer
+            .and_then(|entry| entry.backend.telemetry_receiver().borrow().clone());
+
+        let matched_tray_json = if let Some(color) = color_hint {
+            let telemetry = live_telemetry.as_ref().ok_or_else(|| {
+                ServiceError::Failed("printer telemetry unavailable for color matching".to_owned())
+            })?;
+            let trays = loaded_trays(telemetry, None)
                 .map_err(|e| ServiceError::Failed(e.to_string()))?;
             let m = match_tray_by_color(&trays, color, material_hint)
                 .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
-            Some(m)
+            let (ams_id, slot_id) = tray_source_ids(m.source);
+            Some(json!({
+                "ams_id": ams_id,
+                "slot_id": slot_id,
+                "material": m.material,
+                "color": m.color,
+                "delta_e": m.delta_e,
+            }))
+        } else if use_ams_hint != Some(false) {
+            live_telemetry
+                .as_ref()
+                .and_then(|telem| default_ams_tray_from_telemetry(telem, material_hint))
+                .map(|tray| {
+                    let (ams_id, slot_id) = tray_source_ids(tray.source);
+                    json!({
+                        "ams_id": ams_id,
+                        "slot_id": slot_id,
+                        "material": tray.material,
+                        "color": tray.color,
+                        "default_selected": true,
+                    })
+                })
         } else {
             None
         };
 
-        let output_path = args
-            .get("output_path")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let stem = model_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("sliced");
-                std::env::temp_dir().join(format!("{stem}.gcode.3mf"))
-            });
+        let output_path = if let Some(raw_out) = args.get("output_path") {
+            let out_str = raw_out
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServiceError::InvalidParams("'output_path' must be a non-empty string".to_owned())
+                })?;
+            canonicalize_output_path(Path::new(out_str))
+                .map_err(|e| ServiceError::InvalidParams(e.to_string()))?
+        } else {
+            let stem = model_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sliced");
+            let temp_dir = platform_temp_dir();
+            unique_slice_output_path(&temp_dir, stem)
+                .map_err(|e| ServiceError::Failed(e.to_string()))?
+        };
 
-        let req = SliceRequest::new(vec![model_path], output_path);
+        let (settings_files, filament_files) = self.resolve_slice_presets(&target_model)?;
+        let mut req = SliceRequest::new(vec![effective_model_path], output_path);
+        req.settings_files = settings_files;
+        req.filament_files = filament_files;
+        req.arrange = Some(true);
+        req.ensure_on_bed = true;
+
         let slice_out = slicer
             .slice(&req)
             .map_err(|e| ServiceError::Failed(e.to_string()))?;
+
+        let slot_plan = live_telemetry
+            .as_ref()
+            .zip(slice_out.manifest.plates.first())
+            .and_then(|(telem, plate)| {
+                try_plan_vortek_slots(
+                    &target_model,
+                    telem,
+                    plate,
+                    slice_out.manifest.project_settings.as_ref(),
+                )
+            });
 
         let mut out = Map::new();
         out.insert(
@@ -722,21 +852,16 @@ impl PrintService {
             Value::String(slice_out.output_path.display().to_string()),
         );
         out.insert("duration_ms".to_owned(), json!(slice_out.duration_ms));
-        if let Some(m) = matched_tray {
-            let (ams_id, slot_id) = match m.source {
-                TraySource::Ams { ams_id, slot_id } => (ams_id, slot_id),
-                TraySource::External => (254, 254),
-            };
-            out.insert(
-                "matched_tray".to_owned(),
-                json!({
-                    "ams_id": ams_id,
-                    "slot_id": slot_id,
-                    "material": m.material,
-                    "color": m.color,
-                    "delta_e": m.delta_e,
-                }),
-            );
+        out.insert("slicer_kind".to_owned(), json!(slice_out.slicer_kind));
+        out.insert(
+            "manifest".to_owned(),
+            summarize_manifest(&slice_out.manifest),
+        );
+        if let Some(matched) = matched_tray_json {
+            out.insert("matched_tray".to_owned(), matched);
+        }
+        if let Some(plan) = slot_plan {
+            out.insert("slot_plan".to_owned(), json!(plan));
         }
         Ok(out)
     }
@@ -752,26 +877,83 @@ impl PrintService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ServiceError::InvalidParams("missing required 'file' argument".to_owned()))?;
-        let plate_index = args
-            .get("plate_index")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(1);
+        let plate_index = parse_plate_index(args)?;
+        let use_ams_arg = parse_optional_bool(args, "use_ams")?;
+        let explicit_mapping = parse_explicit_ams_mapping(args)?;
 
-        let local_path = Path::new(file_arg);
-        let remote_file = if local_path.is_file() {
-            let file = File::open(local_path).map_err(|e| ServiceError::Failed(e.to_string()))?;
-            let filename = local_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("job.gcode.3mf")
-                .to_owned();
+        if use_ams_arg == Some(true)
+            && explicit_mapping
+                .as_ref()
+                .is_some_and(|m| !m.uses_ams())
+        {
+            return Err(ServiceError::InvalidParams(
+                "cannot set use_ams=true when mapping targets only the external spool (254, 254)"
+                    .to_owned(),
+            ));
+        }
+
+        // Pre-upload local .gcode.3mf safety check (O_NOFOLLOW + TempCaps + forbidden G-code).
+        let temp_caps = entry.temp_caps();
+        let validated_local = validate_local_job_archive(
+            file_arg,
+            plate_index,
+            &temp_caps,
+            explicit_mapping.is_none() && use_ams_arg != Some(false),
+        )?;
+
+        // Resolve final AMS mapping & use_ams BEFORE performing FTPS upload.
+        let telemetry = entry.backend.telemetry_receiver().borrow().clone();
+        let (ams_mapping, use_ams) = if let Some(mapping) = explicit_mapping {
+            let use_ams = use_ams_arg.unwrap_or_else(|| mapping.uses_ams());
+            (Some(mapping), use_ams)
+        } else if use_ams_arg == Some(false) {
+            (None, false)
+        } else {
+            let planned = telemetry
+                .as_ref()
+                .zip(validated_local.as_ref().and_then(|v| v.manifest.as_ref()))
+                .and_then(|(telem, manifest)| {
+                    let plate = manifest
+                        .plates
+                        .iter()
+                        .find(|p| p.index == plate_index)
+                        .or_else(|| manifest.plates.first())?;
+                    try_plan_vortek_slots(
+                        &entry.parsed_model(),
+                        telem,
+                        plate,
+                        manifest.project_settings.as_ref(),
+                    )
+                });
+            if let Some(plan) = planned {
+                if use_ams_arg == Some(true) && !plan.use_ams {
+                    return Err(ServiceError::InvalidParams(
+                        "use_ams=true requested but planned slot mapping uses external spool only"
+                            .to_owned(),
+                    ));
+                }
+                let use_ams = use_ams_arg.unwrap_or(plan.use_ams);
+                (Some(plan.mapping), use_ams)
+            } else if let Some(tray) = telemetry
+                .as_ref()
+                .and_then(|telem| default_ams_tray_from_telemetry(telem, None))
+            {
+                let (ams_id, slot_id) = tray_source_ids(tray.source);
+                let mapping = AmsMapping::from_slot_refs_auto(vec![AmsSlotRef { ams_id, slot_id }])
+                    .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
+                (Some(mapping), true)
+            } else {
+                (None, use_ams_arg.unwrap_or(false))
+            }
+        };
+
+        let remote_file = if let Some(local) = validated_local {
             let uploaded = entry
                 .backend
                 .upload_3mf(
-                    file,
+                    local.file,
                     UploadTarget {
-                        remote_filename: filename,
+                        remote_filename: local.filename,
                         remote_dir: None,
                     },
                     plate_index,
@@ -784,34 +966,13 @@ impl PrintService {
             file_arg.to_owned()
         };
 
-        let ams_mapping = match (
-            args.get("ams_id").and_then(Value::as_u64),
-            args.get("slot_id").and_then(Value::as_u64),
-        ) {
-            (Some(a), Some(s)) => {
-                let ams_id = u8::try_from(a)
-                    .map_err(|_| ServiceError::InvalidParams("ams_id out of range".to_owned()))?;
-                let slot_id = u8::try_from(s)
-                    .map_err(|_| ServiceError::InvalidParams("slot_id out of range".to_owned()))?;
-                Some(
-                    AmsMapping::from_slot_refs(vec![AmsSlotRef { ams_id, slot_id }])
-                        .map_err(|e| ServiceError::InvalidParams(e.to_string()))?,
-                )
-            }
-            _ => None,
-        };
-        let use_ams = args
-            .get("use_ams")
-            .and_then(Value::as_bool)
-            .unwrap_or(ams_mapping.is_some());
-
         entry
             .backend
             .send_command(PrinterCommand::StartProjectFile(ProjectFileRequest {
                 file: remote_file.clone(),
                 plate_index,
                 use_ams,
-                ams_mapping,
+                ams_mapping: ams_mapping.clone(),
                 bed_leveling: true,
                 flow_calibration: false,
                 vibration_calibration: false,
@@ -826,6 +987,10 @@ impl PrintService {
         out.insert("printer_id".to_owned(), Value::String(entry.id.clone()));
         out.insert("file".to_owned(), Value::String(remote_file));
         out.insert("plate_index".to_owned(), json!(plate_index));
+        out.insert("use_ams".to_owned(), Value::Bool(use_ams));
+        if let Some(mapping) = ams_mapping {
+            out.insert("ams_mapping".to_owned(), json!(mapping));
+        }
         Ok(out)
     }
 
@@ -852,18 +1017,65 @@ impl PrintService {
         args: &Map<String, Value>,
     ) -> Result<Map<String, Value>, ServiceError> {
         let entry = self.resolve_printer(args)?;
-        let mut applied = Map::new();
+        let temp_caps = entry.temp_caps();
 
-        if let Some(nozzle) = args.get("nozzle_c").and_then(Value::as_f64) {
-            let target_c = self
-                .temp_caps
-                .validate_nozzle(nozzle)
+        // Validate every requested heater cap upfront so a rejected target never partially heats.
+        let nozzle_target = if let Some(raw) = args.get("nozzle_c") {
+            let val = raw.as_f64().ok_or_else(|| {
+                ServiceError::InvalidParams("nozzle_c must be a number".to_owned())
+            })?;
+            let target_c = temp_caps
+                .validate_nozzle(val)
                 .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
-            let extruder_index = args
-                .get("extruder_index")
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(0);
+            let extruder_index = if let Some(raw_ext) = args.get("extruder_index") {
+                raw_ext
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .ok_or_else(|| {
+                        ServiceError::InvalidParams("extruder_index out of range".to_owned())
+                    })?
+            } else {
+                0
+            };
+            Some((extruder_index, target_c))
+        } else {
+            None
+        };
+
+        let bed_target = if let Some(raw) = args.get("bed_c") {
+            let val = raw.as_f64().ok_or_else(|| {
+                ServiceError::InvalidParams("bed_c must be a number".to_owned())
+            })?;
+            Some(
+                temp_caps
+                    .validate_bed(val)
+                    .map_err(|e| ServiceError::InvalidParams(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let chamber_target = if let Some(raw) = args.get("chamber_c") {
+            let val = raw.as_f64().ok_or_else(|| {
+                ServiceError::InvalidParams("chamber_c must be a number".to_owned())
+            })?;
+            Some(
+                temp_caps
+                    .validate_chamber(val)
+                    .map_err(|e| ServiceError::InvalidParams(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        if nozzle_target.is_none() && bed_target.is_none() && chamber_target.is_none() {
+            return Err(ServiceError::InvalidParams(
+                "specify at least one of nozzle_c, bed_c, or chamber_c".to_owned(),
+            ));
+        }
+
+        let mut applied = Map::new();
+        if let Some((extruder_index, target_c)) = nozzle_target {
             entry
                 .backend
                 .send_command(PrinterCommand::SetNozzleTemp {
@@ -874,12 +1086,7 @@ impl PrintService {
                 .map_err(|e| ServiceError::Failed(e.to_string()))?;
             applied.insert("nozzle_c".to_owned(), json!(target_c));
         }
-
-        if let Some(bed) = args.get("bed_c").and_then(Value::as_f64) {
-            let target_c = self
-                .temp_caps
-                .validate_bed(bed)
-                .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
+        if let Some(target_c) = bed_target {
             entry
                 .backend
                 .send_command(PrinterCommand::SetBedTemp { target_c })
@@ -887,24 +1094,13 @@ impl PrintService {
                 .map_err(|e| ServiceError::Failed(e.to_string()))?;
             applied.insert("bed_c".to_owned(), json!(target_c));
         }
-
-        if let Some(chamber) = args.get("chamber_c").and_then(Value::as_f64) {
-            let target_c = self
-                .temp_caps
-                .validate_chamber(chamber)
-                .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
+        if let Some(target_c) = chamber_target {
             entry
                 .backend
                 .send_command(PrinterCommand::SetChamberTemp { target_c })
                 .await
                 .map_err(|e| ServiceError::Failed(e.to_string()))?;
             applied.insert("chamber_c".to_owned(), json!(target_c));
-        }
-
-        if applied.is_empty() {
-            return Err(ServiceError::InvalidParams(
-                "specify at least one of nozzle_c, bed_c, or chamber_c".to_owned(),
-            ));
         }
         applied.insert("printer_id".to_owned(), Value::String(entry.id.clone()));
         Ok(applied)
@@ -966,6 +1162,333 @@ impl PrintService {
         out.insert("chamber_light".to_owned(), json!(mode));
         Ok(out)
     }
+}
+
+struct StagedTempFile {
+    path: PathBuf,
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct ValidatedLocalJob {
+    file: File,
+    filename: String,
+    manifest: Option<SlicedArchiveManifest>,
+}
+
+fn platform_temp_dir() -> PathBuf {
+    std::env::var_os("DARWIN_USER_TEMP_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn tray_source_ids(source: TraySource) -> (u8, u8) {
+    match source {
+        TraySource::Ams { ams_id, slot_id } => (ams_id, slot_id),
+        TraySource::External => (254, 254),
+    }
+}
+
+fn parse_optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, ServiceError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(ServiceError::InvalidParams(format!(
+            "'{key}' must be a boolean"
+        ))),
+    }
+}
+
+fn parse_plate_index(args: &Map<String, Value>) -> Result<u32, ServiceError> {
+    let Some(raw) = args.get("plate_index") else {
+        return Ok(1);
+    };
+    let value = raw
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            ServiceError::InvalidParams("plate_index must be an integer >= 1".to_owned())
+        })?;
+    Ok(value)
+}
+
+fn parse_explicit_ams_mapping(args: &Map<String, Value>) -> Result<Option<AmsMapping>, ServiceError> {
+    match (args.get("ams_id"), args.get("slot_id")) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => Ok(None),
+        (Some(a_val), Some(s_val)) => {
+            let ams_id = a_val
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| ServiceError::InvalidParams("ams_id out of range".to_owned()))?;
+            let slot_id = s_val
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| ServiceError::InvalidParams("slot_id out of range".to_owned()))?;
+            let mapping = AmsMapping::from_slot_refs_auto(vec![AmsSlotRef { ams_id, slot_id }])
+                .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
+            Ok(Some(mapping))
+        }
+        _ => Err(ServiceError::InvalidParams(
+            "ams_id and slot_id must be specified together".to_owned(),
+        )),
+    }
+}
+
+fn parse_part_filaments(args: &Map<String, Value>) -> Result<Vec<PartFilament>, ServiceError> {
+    let Some(raw) = args.get("part_filaments") else {
+        return Ok(Vec::new());
+    };
+    let items = raw.as_array().ok_or_else(|| {
+        ServiceError::InvalidParams("'part_filaments' must be an array of '<object>=<filament>' strings".to_owned())
+    })?;
+    items
+        .iter()
+        .map(|item| {
+            let s = item.as_str().ok_or_else(|| {
+                ServiceError::InvalidParams("each part_filaments entry must be a string".to_owned())
+            })?;
+            PartFilament::from_str(s).map_err(|e| ServiceError::InvalidParams(e.to_string()))
+        })
+        .collect()
+}
+
+fn stage_part_filaments_3mf(
+    model_path: &Path,
+    part_filaments: &[PartFilament],
+) -> Result<StagedTempFile, ServiceError> {
+    let objects = build_objects(model_path)
+        .map_err(|e| ServiceError::InvalidParams(format!("cannot apply part_filaments: {e}")))?;
+    let mut assignments = Vec::with_capacity(part_filaments.len());
+    for pf in part_filaments {
+        let matches: Vec<_> = objects
+            .iter()
+            .filter(|obj| obj.name == pf.object)
+            .cloned()
+            .collect();
+        match matches.as_slice() {
+            [obj] => assignments.push((obj.clone(), pf.filament)),
+            [] => {
+                return Err(ServiceError::InvalidParams(format!(
+                    "part_filaments references unknown 3MF object '{}'",
+                    pf.object
+                )));
+            }
+            _ => {
+                return Err(ServiceError::InvalidParams(format!(
+                    "part_filaments object '{}' is ambiguous in 3MF model",
+                    pf.object
+                )));
+            }
+        }
+    }
+    let xml = model_settings_config(&assignments)
+        .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
+    let temp_dir = fs::canonicalize(platform_temp_dir())
+        .map_err(|e| ServiceError::Failed(format!("temp directory unavailable: {e}")))?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = STAGED_MODEL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged_path = temp_dir.join(format!("owo-part-filaments-{pid}-{nanos}-{seq}.3mf"));
+    stage_with_model_settings(model_path, &staged_path, &xml)
+        .map_err(|e| ServiceError::InvalidParams(e.to_string()))?;
+    Ok(StagedTempFile { path: staged_path })
+}
+
+fn default_ams_tray_from_telemetry(
+    telemetry: &PrinterTelemetry,
+    material_hint: Option<&str>,
+) -> Option<LoadedTray> {
+    let trays = loaded_trays(telemetry, None).ok()?;
+    let ams_trays = trays
+        .into_iter()
+        .filter(|tray| matches!(tray.source, TraySource::Ams { .. }));
+    if let Some(material) = material_hint {
+        ams_trays
+            .filter(|tray| tray.material.eq_ignore_ascii_case(material))
+            .min_by_key(|tray| tray_source_ids(tray.source))
+    } else {
+        ams_trays.min_by_key(|tray| tray_source_ids(tray.source))
+    }
+}
+
+fn try_plan_vortek_slots(
+    model: &PrinterModel,
+    telemetry: &PrinterTelemetry,
+    plate: &SlicedPlateManifest,
+    project_settings: Option<&ProjectSettingsSummary>,
+) -> Option<SlotMappingPlan> {
+    let topology = topology_from_telemetry(model, telemetry, None).ok()?;
+    let trays = loaded_trays(telemetry, None).ok()?;
+    let filaments = plate_filaments(plate, project_settings).ok()?;
+    plan_filament_slots(&topology, &trays, &filaments, &[]).ok()
+}
+
+fn validate_local_job_archive(
+    file_arg: &str,
+    plate_index: u32,
+    temp_caps: &TempCaps,
+    read_manifest: bool,
+) -> Result<Option<ValidatedLocalJob>, ServiceError> {
+    if file_arg.starts_with("ftp:///") || file_arg.starts_with("file:///") {
+        return Ok(None);
+    }
+    let local_path = Path::new(file_arg);
+    let sym_meta = match fs::symlink_metadata(local_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ServiceError::Failed(format!(
+                "unable to inspect local job file '{}': {err}",
+                local_path.display()
+            )));
+        }
+    };
+
+    if local_path.components().any(|c| matches!(c, Component::ParentDir))
+        || file_arg.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(ServiceError::InvalidParams(
+            "local job file path must not contain '..' traversal or control characters".to_owned(),
+        ));
+    }
+    if sym_meta.file_type().is_symlink() {
+        return Err(ServiceError::InvalidParams(
+            "local job file must not be a symlink".to_owned(),
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(ServiceError::InvalidParams(
+            "local job path must be a regular file".to_owned(),
+        ));
+    }
+
+    // Open with O_NOFOLLOW and validate + upload using the same descriptor (prevents TOCTOU swap).
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(local_path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => {
+                ServiceError::InvalidParams("local job file must not be a symlink".to_owned())
+            }
+            _ => ServiceError::Failed(format!("failed to open local job file: {e}")),
+        })?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| ServiceError::Failed(format!("failed to stat local job file: {e}")))?;
+    if !meta.is_file() {
+        return Err(ServiceError::InvalidParams(
+            "opened job file is not a regular file".to_owned(),
+        ));
+    }
+    let archive_size = meta.len();
+    if archive_size > MAX_ARCHIVE_FILE_BYTES {
+        return Err(ServiceError::InvalidParams(format!(
+            "local job archive exceeds maximum size of {MAX_ARCHIVE_FILE_BYTES} bytes"
+        )));
+    }
+
+    let safety_report = inspect_plate_gcode_safety_reader(
+        &mut file,
+        archive_size,
+        plate_index,
+        SLICE_GCODE_FORBIDDEN_COMMANDS,
+        &InspectLimits::default(),
+    )
+    .map_err(|e| ServiceError::InvalidParams(format!("pre-upload 3MF safety check failed: {e}")))?;
+    safety_report
+        .validate_against(temp_caps)
+        .map_err(|e| ServiceError::InvalidParams(format!("pre-upload safety gate rejected job: {e}")))?;
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| ServiceError::Failed(format!("failed to rewind validated archive: {e}")))?;
+
+    let manifest = if read_manifest {
+        let parsed = inspect_3mf_reader(
+            &mut file,
+            archive_size,
+            &InspectOptions {
+                verify_md5: false,
+                extract_thumbnails: false,
+                require_sliced: false,
+                ..InspectOptions::default()
+            },
+        )
+        .ok();
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| ServiceError::Failed(format!("failed to rewind validated archive: {e}")))?;
+        parsed
+    } else {
+        None
+    };
+
+    let filename = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("job.gcode.3mf")
+        .to_owned();
+
+    Ok(Some(ValidatedLocalJob {
+        file,
+        filename,
+        manifest,
+    }))
+}
+
+fn summarize_manifest(manifest: &SlicedArchiveManifest) -> Value {
+    let plates: Vec<Value> = manifest
+        .plates
+        .iter()
+        .map(|p| {
+            let filaments: Vec<Value> = p
+                .filaments
+                .iter()
+                .map(|f| {
+                    json!({
+                        "id": f.id,
+                        "filament_type": f.filament_type,
+                        "color": f.color,
+                        "used_g": f.used_g,
+                        "used_m": f.used_m,
+                        "nozzle_diameter": f.nozzle_diameter,
+                        "group_id": f.group_id,
+                    })
+                })
+                .collect();
+            json!({
+                "index": p.index,
+                "printer_model_id": p.printer_model_id,
+                "prediction_secs": p.prediction_secs,
+                "weight_grams": p.weight_grams,
+                "layer_count": p.layer_count,
+                "gcode_nozzle_temp_c": p.gcode_nozzle_temp_c,
+                "gcode_bed_temp_c": p.gcode_bed_temp_c,
+                "gcode_md5_verified": p.gcode_md5_verified,
+                "support_used": p.support_used,
+                "outside": p.outside,
+                "has_thumbnail": p.thumbnail.is_some(),
+                "filaments": filaments,
+            })
+        })
+        .collect();
+    json!({
+        "client_type": manifest.client_type,
+        "client_version": manifest.client_version,
+        "plate_count": manifest.plates.len(),
+        "total_prediction_secs": manifest.total_prediction_secs,
+        "total_weight_grams": manifest.total_weight_grams,
+        "plates": plates,
+    })
 }
 
 fn collect_json_profiles(root: &Path, dir: &Path, depth: u8, out: &mut Vec<String>) {

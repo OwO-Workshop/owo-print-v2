@@ -616,6 +616,25 @@ impl AmsSlotRef {
         self.ams_id == UNUSED_AMS_SLOT_REF.ams_id && self.slot_id == UNUSED_AMS_SLOT_REF.slot_id
     }
 
+    /// Returns `true` when either field uses a reserved sentinel value (`254` or `255`)
+    /// without forming a valid paired sentinel (`(254, 254)` or `(255, 255)`).
+    #[must_use]
+    pub const fn has_malformed_sentinel(self) -> bool {
+        if self.is_external_spool() || self.is_unused() {
+            return false;
+        }
+        self.ams_id == EXTERNAL_SPOOL_TRAY_ID
+            || self.slot_id == EXTERNAL_SPOOL_TRAY_ID
+            || self.ams_id == UNUSED_AMS_SLOT_REF.ams_id
+            || self.slot_id == UNUSED_AMS_SLOT_REF.slot_id
+    }
+
+    /// Returns `true` when this slot targets a real AMS / AMS HT unit (not external or unused).
+    #[must_use]
+    pub const fn is_ams_slot(self) -> bool {
+        !self.is_unused() && !self.is_external_spool() && !self.has_malformed_sentinel()
+    }
+
     #[must_use]
     pub const fn to_legacy_index(self) -> Option<i32> {
         if self.is_unused() {
@@ -666,6 +685,44 @@ impl AmsMapping {
         Self {
             ams_mapping: Vec::new(),
             ams_mapping2: slots,
+        }
+    }
+
+    /// Builds a dual-format mapping when all slots fit legacy flat indices, or an `ams_mapping2`-only
+    /// mapping when any slot targets an extended unit such as AMS HT (`ams_id >= 128`).
+    /// Rejects malformed half-sentinels and out-of-range AMS tray indices fail-closed.
+    pub fn from_slot_refs_auto(slots: Vec<AmsSlotRef>) -> Result<Self, PrintError> {
+        for (idx, &slot) in slots.iter().enumerate() {
+            if slot.has_malformed_sentinel() {
+                return Err(PrintError::InvalidAmsMapping(format!(
+                    "slot entry {idx} has malformed sentinel pair (ams_id={}, slot_id={})",
+                    slot.ams_id, slot.slot_id
+                )));
+            }
+            if slot.is_ams_slot() && slot.slot_id >= AMS_SLOTS_PER_UNIT {
+                return Err(PrintError::InvalidAmsMapping(format!(
+                    "slot entry {idx} has out-of-range AMS tray slot_id={} (expected 0..{})",
+                    slot.slot_id, AMS_SLOTS_PER_UNIT
+                )));
+            }
+        }
+        if slots.iter().any(|slot| slot.to_legacy_index().is_none()) {
+            Ok(Self::from_v2_only(slots))
+        } else {
+            Self::from_slot_refs(slots)
+        }
+    }
+
+    /// Returns `true` if at least one entry maps to a real AMS / AMS HT tray
+    /// (as opposed to unused slots or the external spool `(254, 254)`).
+    #[must_use]
+    pub fn uses_ams(&self) -> bool {
+        if !self.ams_mapping2.is_empty() {
+            self.ams_mapping2.iter().copied().any(AmsSlotRef::is_ams_slot)
+        } else {
+            self.ams_mapping.iter().copied().any(|idx| {
+                idx != LEGACY_UNUSED_AMS_INDEX && idx != i32::from(EXTERNAL_SPOOL_TRAY_ID)
+            })
         }
     }
 
@@ -728,6 +785,12 @@ impl AmsMapping {
                     )));
                 }
                 continue;
+            }
+            if slot_ref.has_malformed_sentinel() {
+                return Err(PrintError::InvalidAmsMapping(format!(
+                    "ams_mapping2[{idx}] has malformed sentinel pair (ams_id={}, slot_id={})",
+                    slot_ref.ams_id, slot_ref.slot_id
+                )));
             }
             if !has_slot(slot_ref.ams_id, slot_ref.slot_id) {
                 return Err(PrintError::InvalidAmsMapping(format!(
@@ -841,4 +904,78 @@ pub struct CameraFrame {
     pub timestamp_ms: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ams_mapping_external_spool_and_ams_ht_semantics() -> Result<(), PrintError> {
+        let ext = AmsMapping::from_slot_refs_auto(vec![AmsSlotRef::external_spool()])?;
+        assert!(!ext.uses_ams());
+        assert_eq!(ext.ams_mapping, vec![254]);
+        assert_eq!(ext.ams_mapping2, vec![AmsSlotRef::external_spool()]);
+
+        let std_ams = AmsMapping::from_slot_refs_auto(vec![AmsSlotRef {
+            ams_id: 1,
+            slot_id: 2,
+        }])?;
+        assert!(std_ams.uses_ams());
+        assert_eq!(std_ams.ams_mapping, vec![6]);
+
+        let ht = AmsMapping::from_slot_refs_auto(vec![AmsSlotRef {
+            ams_id: 128,
+            slot_id: 0,
+        }])?;
+        assert!(ht.uses_ams());
+        assert!(ht.ams_mapping.is_empty());
+        assert_eq!(
+            ht.ams_mapping2,
+            vec![AmsSlotRef {
+                ams_id: 128,
+                slot_id: 0,
+            }]
+        );
+
+        let mixed = AmsMapping::from_slot_refs_auto(vec![
+            AmsSlotRef::external_spool(),
+            AmsSlotRef {
+                ams_id: 128,
+                slot_id: 0,
+            },
+        ])?;
+        assert!(mixed.uses_ams());
+        assert!(mixed.ams_mapping.is_empty());
+
+        let ht_unit = AmsUnit {
+            id: 128,
+            humidity_level: Some(1),
+            temp_c: Some(45.0),
+            trays: vec![FilamentTray {
+                id: 0,
+                material: Some("PA-CF".to_owned()),
+                color_rgba: Some("000000FF".to_owned()),
+                remain_percent: Some(80),
+                nozzle_temp_min_c: Some(260),
+                nozzle_temp_max_c: Some(300),
+                bed_temp_c: Some(100),
+                tag_uid: None,
+            }],
+        };
+        ht.validate(std::slice::from_ref(&ht_unit), false)?;
+        mixed.validate(std::slice::from_ref(&ht_unit), true)?;
+
+        assert!(AmsMapping::from_slot_refs_auto(vec![AmsSlotRef {
+            ams_id: 254,
+            slot_id: 0,
+        }])
+        .is_err());
+        assert!(AmsMapping::from_slot_refs_auto(vec![AmsSlotRef {
+            ams_id: 0,
+            slot_id: 4,
+        }])
+        .is_err());
+        Ok(())
+    }
 }

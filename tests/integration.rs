@@ -168,7 +168,20 @@ impl SlicerBackend for MockSlicer {
     }
 
     fn slice(&self, request: &SliceRequest) -> Result<SliceOutput, SlicerError> {
-        fs::write(&request.output_path, b"PK\x03\x04mock-sliced-benchy")?;
+        let file = File::create(&request.output_path)?;
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer
+            .start_file("Metadata/plate_1.gcode", opts)
+            .map_err(|e| SlicerError::Io(std::io::Error::other(e.to_string())))?;
+        std::io::Write::write_all(
+            &mut writer,
+            b"; mock sliced benchy\nM1002 gcode_claim_action : 2\nM104 S220\nM140 S60\nG1 X10 Y10\n",
+        )?;
+        writer
+            .finish()
+            .map_err(|e| SlicerError::Io(std::io::Error::other(e.to_string())))?;
         Ok(SliceOutput {
             output_path: request.output_path.clone(),
             manifest: SlicedArchiveManifest {
