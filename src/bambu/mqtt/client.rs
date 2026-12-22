@@ -234,6 +234,16 @@ impl BambuMqttClient {
         let _lifecycle = self.lifecycle_lock.lock().await;
 
         if self.has_live_session()? {
+            if self.telemetry_tx.borrow().is_none() {
+                let mut telemetry_rx = self.telemetry_tx.subscribe();
+                let mut error_rx = self.error_tx.subscribe();
+                let _ = await_initial_telemetry(
+                    &mut telemetry_rx,
+                    &mut error_rx,
+                    Duration::from_millis(self.config.initial_status_timeout_ms),
+                )
+                .await?;
+            }
             return Ok(());
         }
 
@@ -398,6 +408,14 @@ impl BambuMqttClient {
         &self,
         max_wait: Duration,
     ) -> Result<PrinterTelemetry, PrintError> {
+        if !self.has_live_session()? {
+            if let Some(err) = self.error_tx.borrow().clone() {
+                return Err(err.to_print_error());
+            }
+            return Err(PrintError::ProtocolError(
+                "MQTT client is not connected".to_owned(),
+            ));
+        }
         let mut telemetry_rx = self.telemetry_tx.subscribe();
         let mut error_rx = self.error_tx.subscribe();
         await_initial_telemetry(&mut telemetry_rx, &mut error_rx, max_wait).await
