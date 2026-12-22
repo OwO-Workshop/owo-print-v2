@@ -19,6 +19,12 @@ pub const MIN_PRINTER_SERIAL_LEN: usize = 4;
 /// Maximum character length of a validated printer serial number.
 pub const MAX_PRINTER_SERIAL_LEN: usize = 64;
 
+/// Minimum character length of a validated `keychain_account` alias.
+pub const MIN_KEYCHAIN_ACCOUNT_LEN: usize = 1;
+
+/// Maximum character length of a validated `keychain_account` alias.
+pub const MAX_KEYCHAIN_ACCOUNT_LEN: usize = 64;
+
 /// Maximum byte length of a validated printer LAN access code.
 const MAX_ACCESS_CODE_LEN: usize = 32;
 
@@ -124,13 +130,37 @@ pub fn validate_printer_serial(serial: &str) -> Result<(), PrintError> {
     Ok(())
 }
 
-fn validate_keychain_serial(serial: &str) -> Result<(), PrintError> {
-    validate_printer_serial(serial).map_err(|err| PrintError::KeychainError(err.to_string()))
+/// Validates a `keychain_account` alias against `^[a-z0-9][a-z0-9._-]{0,63}$`.
+pub fn validate_keychain_account(account: &str) -> Result<(), PrintError> {
+    let ok = (MIN_KEYCHAIN_ACCOUNT_LEN..=MAX_KEYCHAIN_ACCOUNT_LEN).contains(&account.len())
+        && account
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    if !ok {
+        return Err(PrintError::ConfigError(
+            "keychain_account must match ^[a-z0-9][a-z0-9._-]{0,63}$".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a Keychain lookup key: accepts either a valid printer serial or a valid `keychain_account` alias.
+fn validate_keychain_key(key: &str) -> Result<(), PrintError> {
+    if validate_printer_serial(key).is_ok() || validate_keychain_account(key).is_ok() {
+        return Ok(());
+    }
+    Err(PrintError::KeychainError(format!(
+        "keychain key must match printer serial (^[A-Za-z0-9_-]{{{MIN_PRINTER_SERIAL_LEN},{MAX_PRINTER_SERIAL_LEN}}}$) or keychain_account (^[a-z0-9][a-z0-9._-]{{0,63}}$)"
+    )))
 }
 
 /// Thread-safe credential storage boundary for printer LAN Access Codes.
 pub trait CredentialStore: Send + Sync {
-    /// Stores or updates a printer's access code keyed by validated device serial.
+    /// Stores or updates a printer's access code keyed by validated device serial or account alias.
     fn set_access_code(&self, serial: &str, code: &AccessCode) -> Result<(), PrintError>;
 
     /// Retrieves a printer's access code, or `Ok(None)` when absent.
@@ -138,6 +168,33 @@ pub trait CredentialStore: Send + Sync {
 
     /// Deletes a printer's access code; missing entries succeed idempotently.
     fn delete_access_code(&self, serial: &str) -> Result<(), PrintError>;
+
+    /// Returns `true` when an access code entry exists for `serial`, without returning the secret.
+    fn has_access_code(&self, serial: &str) -> Result<bool, PrintError> {
+        Ok(self.get_access_code(serial)?.is_some())
+    }
+}
+
+/// Stores `code` under `key` and verifies it can be read back identically (zeroizing the read-back copy).
+pub fn store_and_verify_access_code(
+    store: &dyn CredentialStore,
+    key: &str,
+    code: &AccessCode,
+) -> Result<(), PrintError> {
+    store.set_access_code(key, code)?;
+    let round_trip = store.get_access_code(key)?.ok_or_else(|| {
+        PrintError::KeychainError(format!(
+            "credential verification failed: stored access code for '{key}' was not found"
+        ))
+    })?;
+    let matches = round_trip.expose_secret() == code.expose_secret();
+    drop(round_trip);
+    if !matches {
+        return Err(PrintError::KeychainError(format!(
+            "credential verification failed: read-back mismatch for '{key}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Thread-safe in-memory credential store for deterministic tests and simulations.
@@ -163,7 +220,7 @@ impl InMemoryCredentialStore {
 
 impl CredentialStore for InMemoryCredentialStore {
     fn set_access_code(&self, serial: &str, code: &AccessCode) -> Result<(), PrintError> {
-        validate_keychain_serial(serial)?;
+        validate_keychain_key(serial)?;
         let mut guard = self.entries.write().map_err(|_| {
             PrintError::KeychainError("in-memory credential store lock poisoned".to_owned())
         })?;
@@ -172,7 +229,7 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 
     fn get_access_code(&self, serial: &str) -> Result<Option<AccessCode>, PrintError> {
-        validate_keychain_serial(serial)?;
+        validate_keychain_key(serial)?;
         let guard = self.entries.read().map_err(|_| {
             PrintError::KeychainError("in-memory credential store lock poisoned".to_owned())
         })?;
@@ -180,12 +237,20 @@ impl CredentialStore for InMemoryCredentialStore {
     }
 
     fn delete_access_code(&self, serial: &str) -> Result<(), PrintError> {
-        validate_keychain_serial(serial)?;
+        validate_keychain_key(serial)?;
         let mut guard = self.entries.write().map_err(|_| {
             PrintError::KeychainError("in-memory credential store lock poisoned".to_owned())
         })?;
         let _ = guard.remove(serial);
         Ok(())
+    }
+
+    fn has_access_code(&self, serial: &str) -> Result<bool, PrintError> {
+        validate_keychain_key(serial)?;
+        let guard = self.entries.read().map_err(|_| {
+            PrintError::KeychainError("in-memory credential store lock poisoned".to_owned())
+        })?;
+        Ok(guard.contains_key(serial))
     }
 }
 
@@ -229,7 +294,7 @@ impl MacOsKeychainStore {
     }
 
     fn account_for_serial(serial: &str) -> Result<String, PrintError> {
-        validate_keychain_serial(serial)?;
+        validate_keychain_key(serial)?;
         Ok(format!("printer:{serial}"))
     }
 
@@ -456,6 +521,36 @@ mod macos_keychain {
                 Err(map_sec_status("SecItemDelete", status))
             }
         }
+
+        fn has_access_code(&self, serial: &str) -> Result<bool, PrintError> {
+            self.validate_service()?;
+            let account = Self::account_for_serial(serial)?;
+
+            // SAFETY: Static `CFStringRef` constants exported by `Security.framework` live for the
+            // process lifetime and are safely retained under the Core Foundation Get Rule.
+            let (match_limit_key, match_limit_one_val) = unsafe {
+                (
+                    CFString::wrap_under_get_rule(kSecMatchLimit),
+                    CFString::wrap_under_get_rule(kSecMatchLimitOne).into_CFType(),
+                )
+            };
+
+            let mut query_pairs = base_query_pairs(&self.service, &account);
+            query_pairs.push((match_limit_key, match_limit_one_val));
+            let query_dict = CFDictionary::from_CFType_pairs(&query_pairs);
+
+            // SAFETY: Passing `null_mut()` requests no secret data or attributes; `SecItemCopyMatching`
+            // only reports item existence (`errSecSuccess` vs `errSecItemNotFound`).
+            let status =
+                unsafe { SecItemCopyMatching(query_dict.as_concrete_TypeRef(), ptr::null_mut()) };
+            if status == errSecSuccess {
+                Ok(true)
+            } else if status == errSecItemNotFound {
+                Ok(false)
+            } else {
+                Err(map_sec_status("SecItemCopyMatching", status))
+            }
+        }
     }
 }
 
@@ -471,6 +566,45 @@ mod tests {
         assert!(!format!("{code:?}").contains("12345678"));
         assert!(AccessCode::parse("").is_err());
         assert!(AccessCode::parse("has space").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn keychain_account_and_in_memory_store_support_dots_short_names_and_presence()
+    -> Result<(), PrintError> {
+        for valid in ["a", "h2c", "h2c.lab", "studio_01-a.b", &"a".repeat(64)] {
+            validate_keychain_account(valid)?;
+        }
+        for invalid in [
+            "",
+            ".leading",
+            "-leading",
+            "_leading",
+            "UPPER",
+            "has space",
+            "a/b",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_keychain_account(invalid).is_err(),
+                "expected invalid keychain_account: {invalid:?}"
+            );
+        }
+
+        let store = InMemoryCredentialStore::new();
+        let code = AccessCode::parse("12345678")?;
+        for key in ["01P00A450100001", "h2c", "lab.h2c"] {
+            assert!(!store.has_access_code(key)?);
+            store_and_verify_access_code(&store, key, &code)?;
+            assert!(store.has_access_code(key)?);
+            store.delete_access_code(key)?;
+            assert!(!store.has_access_code(key)?);
+        }
+
+        assert!(matches!(
+            store.has_access_code("bad/key"),
+            Err(PrintError::KeychainError(_))
+        ));
         Ok(())
     }
 

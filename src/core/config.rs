@@ -5,12 +5,19 @@
 //! `[printers.<id>]` map. Access Codes are never accepted here (`#[serde(deny_unknown_fields)]`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::core::credentials::validate_printer_serial;
+use crate::core::credentials::{
+    AccessCode, CredentialStore, store_and_verify_access_code, validate_keychain_account,
+    validate_printer_serial,
+};
 use crate::core::domain::{PrinterId, PrinterModel};
 use crate::core::error::PrintError;
 use crate::core::lan_guard::{LanGuard, LanIp};
@@ -18,12 +25,60 @@ use crate::core::lan_guard::{LanGuard, LanIp};
 /// Relative path under `$HOME` for the OwO Print v2 configuration file.
 pub const DEFAULT_CONFIG_REL_PATH: &str = ".owo/products/print/config.toml";
 
-/// Returns `~/.owo/products/print/config.toml` when `$HOME` is set.
+/// Relative path under `$OWO_HOME` (or `~/.owo`) for the OwO Print v2 configuration file.
+pub const OWO_HOME_CONFIG_REL_PATH: &str = "products/print/config.toml";
+
+/// Default maximum decoded camera frame size (`16 MiB`, sufficient for 720p/1080p RGBA8 frames).
+pub const DEFAULT_CAMERA_FRAME_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Upper bound accepted for `[daemon].camera_frame_max_bytes` (`64 MiB`).
+pub const MAX_CAMERA_FRAME_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolves the OwO home directory (`$OWO_HOME` if non-empty, else `$HOME/.owo`).
 #[must_use]
-pub fn default_config_path() -> Option<PathBuf> {
+pub fn resolve_owo_home() -> Option<PathBuf> {
+    if let Some(owo_home) = std::env::var_os("OWO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(owo_home));
+    }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(DEFAULT_CONFIG_REL_PATH))
+        .map(|h| PathBuf::from(h).join(".owo"))
+}
+
+/// Expands `${OWO_HOME}` (and leading `$OWO_HOME`) in `raw` using `owo_home` when provided.
+#[must_use]
+pub fn expand_owo_home_with(raw: &str, owo_home: Option<&Path>) -> PathBuf {
+    let Some(root) = owo_home else {
+        return PathBuf::from(raw);
+    };
+    let root_str = root.to_string_lossy();
+    if raw.contains("${OWO_HOME}") {
+        return PathBuf::from(raw.replace("${OWO_HOME}", &root_str));
+    }
+    if raw == "$OWO_HOME" {
+        return root.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("$OWO_HOME/") {
+        return root.join(rest.trim_start_matches('/'));
+    }
+    PathBuf::from(raw)
+}
+
+/// Expands `${OWO_HOME}` (and leading `$OWO_HOME`) in `path` using [`resolve_owo_home`].
+#[must_use]
+pub fn expand_owo_home(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    expand_owo_home_with(raw, resolve_owo_home().as_deref())
+}
+
+/// Returns `${OWO_HOME}/products/print/config.toml` (or `~/.owo/products/print/config.toml`).
+#[must_use]
+pub fn default_config_path() -> Option<PathBuf> {
+    resolve_owo_home().map(|root| root.join(OWO_HOME_CONFIG_REL_PATH))
 }
 
 /// Maximum accepted byte size of a fleet configuration TOML document (256 KiB).
@@ -102,14 +157,22 @@ pub enum PrinterBackendKind {
 }
 
 /// Headless slicer CLI named by `[slicer].backend`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SlicerBackendKind {
-    /// OrcaSlicer CLI (default).
+    /// Auto-discover installed slicer (OrcaSlicer, falling back to BambuStudio).
     #[default]
+    Auto,
+    /// OrcaSlicer CLI (falling back to BambuStudio when absent).
     OrcaSlicer,
     /// BambuStudio CLI.
     BambuStudio,
+}
+
+/// Returns `true` if `model` is one of the supported `config.toml` schema model values.
+#[must_use]
+pub fn is_supported_schema_model(model: &str) -> bool {
+    SCHEMA_MODELS.contains(&model)
 }
 
 /// Non-secret LAN printer profile. Access codes are strictly prohibited here.
@@ -131,8 +194,29 @@ pub struct PrinterProfile {
     pub machine_profile: Option<String>,
 }
 
+impl PrinterProfile {
+    /// Returns the Keychain account lookup key (`keychain_account` override or `serial`).
+    #[must_use]
+    pub fn credential_key(&self) -> &str {
+        self.keychain_account.as_deref().unwrap_or(&self.serial)
+    }
+
+    /// Returns the canonical `config.toml` schema model string for this printer.
+    #[must_use]
+    pub fn schema_model_str(&self) -> &'static str {
+        match self.model {
+            PrinterModel::H2C => "bambu-h2c",
+            PrinterModel::H2D => "bambu-h2d",
+            PrinterModel::X1C => "bambu-x1c",
+            PrinterModel::P1S => "bambu-p1s",
+            PrinterModel::A1 => "bambu-a1",
+            _ => "custom",
+        }
+    }
+}
+
 /// `[safety]`: LAN-only hard invariants plus opt-in approval settings.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SafetyConfig {
     pub lan_only: bool,
@@ -155,7 +239,7 @@ impl Default for SafetyConfig {
 }
 
 /// `[daemon]`: `owo-printd` idle and connection bounds.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
     pub idle_timeout_secs: u64,
@@ -167,14 +251,14 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             idle_timeout_secs: 600,
-            camera_frame_max_bytes: 2 * 1024 * 1024,
+            camera_frame_max_bytes: DEFAULT_CAMERA_FRAME_MAX_BYTES,
             connect_timeout_ms: 3000,
         }
     }
 }
 
 /// `[slicer]`: local headless slicer CLI settings.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SlicerConfig {
     pub backend: SlicerBackendKind,
@@ -192,7 +276,7 @@ pub struct SlicerConfig {
 impl Default for SlicerConfig {
     fn default() -> Self {
         Self {
-            backend: SlicerBackendKind::OrcaSlicer,
+            backend: SlicerBackendKind::Auto,
             binary_path: None,
             profiles_dir: None,
             default_machine_profile: None,
@@ -278,24 +362,9 @@ fn to_profile(id: PrinterId, p: PrinterProfileToml) -> Result<PrinterProfile, St
         return Err(err("label must be 1..=64 characters"));
     }
     if let Some(ref acct) = p.keychain_account {
-        let ok = acct.len() <= 64
-            && acct
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && acct
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
-        if !ok {
-            return Err(err(
-                "keychain_account must match ^[a-z0-9][a-z0-9._-]{0,63}$",
-            ));
-        }
-        if validate_printer_serial(acct).is_err() {
-            return Err(err(
-                "keychain_account must also be 4..=64 of [a-z0-9_-] (Keychain item key rule)",
-            ));
-        }
+        validate_keychain_account(acct).map_err(|_| {
+            err("keychain_account must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+        })?;
     }
     if p.vortek_hotends.is_some_and(|n| !(1..=12).contains(&n)) {
         return Err(err("vortek_hotends must be 1..=12"));
@@ -382,8 +451,10 @@ impl FleetConfig {
                 raw.len()
             )));
         }
-        let config: Self =
-            toml::from_str(raw).map_err(|err| PrintError::ConfigError(err.to_string()))?;
+        // Use `err.message()` (never `err.to_string()`) so raw TOML lines containing accidentally
+        // pasted secrets (e.g. `access_code = "..."`) are never echoed in error messages or logs.
+        let config: Self = toml::from_str(raw)
+            .map_err(|err| PrintError::ConfigError(err.message().to_owned()))?;
         config.validate()?;
         Ok(config)
     }
@@ -404,9 +475,9 @@ impl FleetConfig {
                 )));
             }
 
-            if profile.name.trim().is_empty() {
+            if profile.name.trim().is_empty() || profile.name.chars().count() > 64 {
                 return Err(PrintError::ConfigError(format!(
-                    "printer '{}' name must not be empty",
+                    "printer '{}' label/name must be 1..=64 non-blank characters",
                     profile.id
                 )));
             }
@@ -448,6 +519,44 @@ impl FleetConfig {
                     profile.id
                 )));
             }
+
+            if let Some(ref acct) = profile.keychain_account {
+                validate_keychain_account(acct).map_err(|err| {
+                    PrintError::ConfigError(format!("printer '{}': {err}", profile.id))
+                })?;
+            }
+
+            if profile.mqtt_port == 0 || profile.ftps_port == 0 || profile.camera_port == Some(0) {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' ports must be 1..=65535",
+                    profile.id
+                )));
+            }
+
+            if profile.vortek_hotends.is_some_and(|n| !(1..=12).contains(&n)) {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' vortek_hotends must be 1..=12",
+                    profile.id
+                )));
+            }
+
+            if profile.ams_units.is_some_and(|n| n > 4) {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' ams_units must be 0..=4",
+                    profile.id
+                )));
+            }
+
+            if profile
+                .machine_profile
+                .as_ref()
+                .is_some_and(|m| m.is_empty() || m.len() > 256)
+            {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' machine_profile must be 1..=256 bytes",
+                    profile.id
+                )));
+            }
         }
 
         if let Some(ref default_id) = self.default_printer
@@ -481,7 +590,7 @@ impl FleetConfig {
             "daemon.camera_frame_max_bytes",
             d.camera_frame_max_bytes,
             65_536,
-            8_388_608,
+            MAX_CAMERA_FRAME_MAX_BYTES,
         )?;
         in_range(
             "daemon.connect_timeout_ms",
@@ -527,6 +636,320 @@ impl FleetConfig {
         }
         Ok(())
     }
+
+    /// Serializes this validated non-secret `FleetConfig` to canonical TOML.
+    pub fn to_toml(&self) -> Result<String, PrintError> {
+        self.validate()?;
+        let mut printers = BTreeMap::new();
+        for profile in &self.printers {
+            let label = (profile.name != profile.id.as_str()).then(|| profile.name.clone());
+            printers.insert(
+                profile.id.clone(),
+                PrinterProfileTomlOut {
+                    label,
+                    lan_ip: profile.lan_ip,
+                    serial: profile.serial.clone(),
+                    model: profile.schema_model_str().to_owned(),
+                    backend: profile.backend,
+                    mqtt_port: profile.mqtt_port,
+                    ftps_port: profile.ftps_port,
+                    camera_port: profile.camera_port,
+                    tls_cert_sha256: profile.tls_cert_sha256.clone(),
+                    keychain_account: profile.keychain_account.clone(),
+                    vortek_hotends: profile.vortek_hotends,
+                    ams_units: profile.ams_units,
+                    machine_profile: profile.machine_profile.clone(),
+                },
+            );
+        }
+        let doc = FleetConfigTomlOut {
+            schema_version: self.schema_version,
+            default_printer: self.default_printer.clone(),
+            safety: self.safety.clone(),
+            daemon: self.daemon.clone(),
+            slicer: self.slicer.clone(),
+            printers,
+        };
+        let rendered = toml::to_string_pretty(&doc)
+            .map_err(|err| PrintError::ConfigError(format!("failed to serialize config: {err}")))?;
+        if rendered.len() > MAX_CONFIG_TOML_BYTES {
+            return Err(PrintError::ConfigError(format!(
+                "serialized config exceeds maximum size of {MAX_CONFIG_TOML_BYTES} bytes"
+            )));
+        }
+        Ok(rendered)
+    }
+
+    /// Loads and validates `config.toml` from disk, rejecting symlinks and oversized files.
+    /// Returns `Err(PrintError::Io(err))` with `ErrorKind::NotFound` when the file is absent.
+    pub fn load_from_file(path: &Path) -> Result<Self, PrintError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| match err.raw_os_error() {
+                Some(libc::ELOOP) => PrintError::ConfigError(format!(
+                    "config path '{}' must not be a symlink",
+                    path.display()
+                )),
+                _ => PrintError::Io(err),
+            })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(PrintError::ConfigError(format!(
+                "config path '{}' must be a regular file",
+                path.display()
+            )));
+        }
+        let cap = u64::try_from(MAX_CONFIG_TOML_BYTES).unwrap_or(u64::MAX);
+        if meta.len() > cap {
+            return Err(PrintError::ConfigError(format!(
+                "fleet configuration exceeds maximum size of {MAX_CONFIG_TOML_BYTES} bytes"
+            )));
+        }
+        let mut raw = String::new();
+        file.take(cap.saturating_add(1))
+            .read_to_string(&mut raw)
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    PrintError::ConfigError(format!(
+                        "config file '{}' is not valid UTF-8",
+                        path.display()
+                    ))
+                } else {
+                    PrintError::Io(err)
+                }
+            })?;
+        Self::from_toml(&raw)
+    }
+
+    /// Saves `self` atomically to `path` (`0700` newly created dirs, `0600` file, symlink-safe)
+    /// and verifies the staged file round-trips through [`Self::load_from_file`] before replacing `path`.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), PrintError> {
+        let rendered = self.to_toml()?;
+        let _ = Self::from_toml(&rendered)?;
+        validate_config_target(path)?;
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        ensure_config_parent_dir(parent)?;
+
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".config.toml.tmp.{}.{seq}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+
+        let write_result = (|| -> Result<(), PrintError> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(rendered.as_bytes())?;
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            file.sync_all()?;
+            drop(file);
+            // Verify full round-trip on the staged file BEFORE replacing any existing config.toml.
+            let _verified = Self::load_from_file(&tmp_path)?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    /// Inserts or replaces a printer profile, optionally marking it as `default_printer`,
+    /// validating the entire config before committing the change.
+    pub fn upsert_printer(
+        &mut self,
+        profile: PrinterProfile,
+        set_default: bool,
+    ) -> Result<(), PrintError> {
+        let mut candidate = self.clone();
+        if let Some(existing) = candidate.printers.iter_mut().find(|p| p.id == profile.id) {
+            *existing = profile.clone();
+        } else {
+            candidate.printers.push(profile.clone());
+        }
+        if set_default || candidate.default_printer.is_none() {
+            candidate.default_printer = Some(profile.id);
+        }
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct FleetConfigTomlOut {
+    schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_printer: Option<PrinterId>,
+    safety: SafetyConfig,
+    daemon: DaemonConfig,
+    slicer: SlicerConfig,
+    printers: BTreeMap<PrinterId, PrinterProfileTomlOut>,
+}
+
+#[derive(Serialize)]
+struct PrinterProfileTomlOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    lan_ip: LanIp,
+    serial: String,
+    model: String,
+    backend: PrinterBackendKind,
+    mqtt_port: u16,
+    ftps_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls_cert_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keychain_account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vortek_hotends: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ams_units: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_profile: Option<String>,
+}
+
+fn validate_config_target(path: &Path) -> Result<(), PrintError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(PrintError::ConfigError(format!(
+            "config path '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_config_parent_dir(parent: &Path) -> Result<(), PrintError> {
+    match fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(PrintError::ConfigError(format!(
+            "config parent '{}' is not a directory",
+            parent.display()
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => ensure_private_dir(parent),
+        Err(err) => Err(PrintError::Io(err)),
+    }
+}
+
+/// Ensures `dir` exists as a non-symlink directory with owner-only `0700` permissions,
+/// applying `fchmod` via an `O_NOFOLLOW | O_DIRECTORY` file descriptor to avoid symlink races.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), PrintError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(PrintError::ConfigError(format!(
+                    "directory '{}' must be a regular non-symlink directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+        }
+        Err(err) => return Err(PrintError::Io(err)),
+    }
+
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => PrintError::ConfigError(format!(
+                "directory '{}' must be a regular non-symlink directory",
+                dir.display()
+            )),
+            _ => PrintError::Io(err),
+        })?;
+    if dir_fd.metadata()?.permissions().mode() & 0o777 != 0o700 {
+        dir_fd.set_permissions(Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Result of checking Keychain credential presence for a single configured printer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrinterCredentialCheck {
+    pub printer_id: PrinterId,
+    pub account_key: String,
+    pub present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Checks credential presence for every printer in `config` without reading or returning secrets.
+#[must_use]
+pub fn check_printer_credentials(
+    config: &FleetConfig,
+    store: &dyn CredentialStore,
+) -> Vec<PrinterCredentialCheck> {
+    config
+        .printers
+        .iter()
+        .map(|profile| {
+            let key = profile.credential_key().to_owned();
+            match store.has_access_code(&key) {
+                Ok(present) => PrinterCredentialCheck {
+                    printer_id: profile.id.clone(),
+                    account_key: key,
+                    present,
+                    error: None,
+                },
+                Err(err) => PrinterCredentialCheck {
+                    printer_id: profile.id.clone(),
+                    account_key: key,
+                    present: false,
+                    error: Some(err.to_string()),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Onboards or updates a printer: validates config, stores and verifies the access code in `store`
+/// (never writing secrets to TOML), atomically writes `0600` `config.toml` under `0700` dirs, and
+/// verifies the saved config round-trips cleanly.
+pub fn onboard_printer_profile(
+    config_path: &Path,
+    profile: PrinterProfile,
+    access_code: &AccessCode,
+    set_default: bool,
+    store: &dyn CredentialStore,
+) -> Result<FleetConfig, PrintError> {
+    validate_config_target(config_path)?;
+    let mut config = match FleetConfig::load_from_file(config_path) {
+        Ok(existing) => existing,
+        Err(PrintError::Io(err)) if err.kind() == io::ErrorKind::NotFound => FleetConfig::default(),
+        Err(err) => return Err(err),
+    };
+    let key = profile.credential_key().to_owned();
+    config.upsert_printer(profile, set_default)?;
+    let _ = config.to_toml()?;
+
+    let had_existing_key = store.has_access_code(&key).unwrap_or(false);
+    store_and_verify_access_code(store, &key, access_code)?;
+    if let Err(err) = config.save_to_file(config_path) {
+        if !had_existing_key {
+            let _ = store.delete_access_code(&key);
+        }
+        return Err(err);
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -547,5 +970,89 @@ access_code = "12345678"
 "#;
         let err = FleetConfig::from_toml(bad);
         assert!(matches!(err, Err(PrintError::ConfigError(_))));
+    }
+
+    #[test]
+    fn expand_owo_home_expands_brace_and_plain_forms() {
+        let home = Path::new("/tmp/owo-custom");
+        assert_eq!(
+            expand_owo_home_with("${OWO_HOME}/global/run/owod.sock", Some(home)),
+            PathBuf::from("/tmp/owo-custom/global/run/owod.sock")
+        );
+        assert_eq!(
+            expand_owo_home_with("$OWO_HOME/products/print/config.toml", Some(home)),
+            PathBuf::from("/tmp/owo-custom/products/print/config.toml")
+        );
+        assert_eq!(
+            expand_owo_home_with("$OWO_HOME//etc/passwd", Some(home)),
+            PathBuf::from("/tmp/owo-custom/etc/passwd")
+        );
+        assert_eq!(
+            expand_owo_home_with("$OWO_HOME", Some(home)),
+            PathBuf::from("/tmp/owo-custom")
+        );
+        assert_eq!(
+            expand_owo_home_with("/var/run/owod.sock", Some(home)),
+            PathBuf::from("/var/run/owod.sock")
+        );
+    }
+
+    #[test]
+    fn keychain_account_allows_dots_and_len_1_to_64_consistently() -> Result<(), PrintError> {
+        for acct in ["a", "h2c", "h2c.lab", "studio_01.h2c-2", &"a".repeat(64)] {
+            let raw = format!(
+                r#"
+schema_version = 1
+
+[printers.h2c]
+lan_ip = "192.168.1.50"
+serial = "01P00A450100001"
+model = "bambu-h2c"
+backend = "bambu-lan"
+keychain_account = "{acct}"
+"#
+            );
+            let cfg = FleetConfig::from_toml(&raw)?;
+            assert_eq!(cfg.printers[0].keychain_account.as_deref(), Some(acct));
+            assert_eq!(cfg.printers[0].credential_key(), acct);
+        }
+
+        for bad in ["", ".dot", "-dash", "UPPER", "has space", &"a".repeat(65)] {
+            let raw = format!(
+                r#"
+schema_version = 1
+
+[printers.h2c]
+lan_ip = "192.168.1.50"
+serial = "01P00A450100001"
+model = "bambu-h2c"
+backend = "bambu-lan"
+keychain_account = "{bad}"
+"#
+            );
+            assert!(
+                matches!(FleetConfig::from_toml(&raw), Err(PrintError::ConfigError(_))),
+                "expected invalid keychain_account to fail: {bad:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_default_camera_frame_max_bytes_is_at_least_16_mib_and_slicer_defaults_auto()
+    -> Result<(), PrintError> {
+        let cfg = FleetConfig::default();
+        assert!(cfg.daemon.camera_frame_max_bytes >= 16 * 1024 * 1024);
+        assert_eq!(cfg.daemon.camera_frame_max_bytes, DEFAULT_CAMERA_FRAME_MAX_BYTES);
+        assert_eq!(cfg.slicer.backend, SlicerBackendKind::Auto);
+        cfg.validate()?;
+
+        let parsed = FleetConfig::from_toml("schema_version = 1\n[slicer]\nbackend = \"auto\"\n")?;
+        assert_eq!(parsed.slicer.backend, SlicerBackendKind::Auto);
+        assert_eq!(
+            parsed.daemon.camera_frame_max_bytes,
+            DEFAULT_CAMERA_FRAME_MAX_BYTES
+        );
+        Ok(())
     }
 }
