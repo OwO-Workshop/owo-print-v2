@@ -6,11 +6,11 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
@@ -199,7 +199,7 @@ impl ShmCameraWriter {
             .mode(0o600)
             .open(&path)?;
         // Immediately unlink so the SHM file is anonymous and cleaned up on close.
-        let _ = fs::remove_file(&path);
+        fs::remove_file(&path)?;
         file.set_len(total_len as u64)?;
 
         let fd: OwnedFd = file.into();
@@ -215,56 +215,7 @@ impl ShmCameraWriter {
     /// Validates an `owod`-allocated `SCM_RIGHTS` SHM file descriptor via `fstat(2)` and maps it
     /// read-write with the 16-byte `ShmSeqlockHeader` + `OWOR` payload layout.
     pub fn from_received_fd(fd: OwnedFd) -> Result<Self, PrintError> {
-        // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `st` is valid writable storage for the duration of `fstat`.
-        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-            return Err(PrintError::Io(io::Error::last_os_error()));
-        }
-
-        let file_type = st.st_mode & libc::S_IFMT;
-        if file_type != libc::S_IFREG {
-            return Err(PrintError::ProtocolError(format!(
-                "expected S_IFREG for received SHM FD, got mode {:#o}",
-                st.st_mode
-            )));
-        }
-        if st.st_nlink != 0 {
-            return Err(PrintError::ProtocolError(format!(
-                "received SHM FD must be unlinked (st_nlink == 0), got {}",
-                st.st_nlink
-            )));
-        }
-        // SAFETY: `geteuid()` is thread-safe and infallible.
-        let expected_uid = unsafe { libc::geteuid() };
-        if st.st_uid != expected_uid {
-            return Err(PrintError::ProtocolError(format!(
-                "received SHM FD uid {} does not match current euid {expected_uid}",
-                st.st_uid
-            )));
-        }
-        let perm = u32::from(st.st_mode) & 0o7777;
-        if perm != 0o600 {
-            return Err(PrintError::ProtocolError(format!(
-                "received SHM FD mode must be 0600, got {perm:#o}"
-            )));
-        }
-
-        let total_len = usize::try_from(st.st_size).map_err(|_| {
-            PrintError::ProtocolError(format!("invalid negative SHM st_size {}", st.st_size))
-        })?;
-        let min_len = SHM_HEADER_BYTES + OWOR_HEADER_BYTES;
-        if total_len < min_len {
-            return Err(PrintError::ProtocolError(format!(
-                "received SHM FD too small ({total_len} B; need >= {min_len} B)"
-            )));
-        }
-        if total_len > MAX_SHM_BYTES {
-            return Err(PrintError::ProtocolError(format!(
-                "received SHM FD size ({total_len} B) exceeds limit ({MAX_SHM_BYTES} B)"
-            )));
-        }
-
+        let total_len = validate_shm_fd(fd.as_raw_fd())?;
         Self::mmap_rw(fd, total_len)
     }
 
@@ -346,13 +297,12 @@ impl ShmCameraWriter {
         hdr.seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
 
-        // SAFETY: `encoded.len() <= self.payload_capacity` and region has `SHM_HEADER_BYTES + payload_capacity` bytes.
-        unsafe {
-            let dst = self.ptr.as_ptr().add(SHM_HEADER_BYTES);
-            ptr::copy_nonoverlapping(encoded.as_ptr(), dst, encoded.len());
-        }
         hdr.payload_len.store(payload_len, Ordering::Relaxed);
         hdr.flags.store(0, Ordering::Relaxed);
+        let dst = self.payload_atoms();
+        for (slot, &byte) in dst.iter().zip(encoded.iter()) {
+            slot.store(byte, Ordering::Relaxed);
+        }
         fence(Ordering::Release);
 
         let even = odd.wrapping_add(1);
@@ -364,26 +314,32 @@ impl ShmCameraWriter {
     #[must_use]
     pub fn read_latest_frame(&self) -> Option<OworRgba8Frame> {
         let hdr = self.header();
+        let src = self.payload_atoms();
         for _ in 0..16 {
             let seq1 = hdr.seq.load(Ordering::Acquire);
             if seq1 == 0 || (seq1 & 1) != 0 {
+                std::hint::spin_loop();
                 continue;
             }
-            let len = hdr.payload_len.load(Ordering::Acquire) as usize;
-            if len < OWOR_HEADER_BYTES || len > self.payload_capacity {
+            let len = hdr.payload_len.load(Ordering::Relaxed) as usize;
+            if len < OWOR_HEADER_BYTES || len > src.len() {
+                fence(Ordering::Acquire);
+                if hdr.seq.load(Ordering::Relaxed) != seq1 {
+                    std::hint::spin_loop();
+                    continue;
+                }
                 return None;
             }
-            let mut copy = vec![0u8; len];
-            // SAFETY: `len <= self.payload_capacity` and region is valid for `self.total_len`.
-            unsafe {
-                let src = self.ptr.as_ptr().add(SHM_HEADER_BYTES);
-                ptr::copy_nonoverlapping(src, copy.as_mut_ptr(), len);
+            let mut copy = Vec::with_capacity(len);
+            for atom in &src[..len] {
+                copy.push(atom.load(Ordering::Relaxed));
             }
             fence(Ordering::Acquire);
-            let seq2 = hdr.seq.load(Ordering::Acquire);
+            let seq2 = hdr.seq.load(Ordering::Relaxed);
             if seq1 == seq2 {
                 return decode_owor_rgba8_frame(&copy);
             }
+            std::hint::spin_loop();
         }
         None
     }
@@ -392,6 +348,72 @@ impl ShmCameraWriter {
         // SAFETY: `self.ptr` is page-aligned (`mmap`) and at least `SHM_HEADER_BYTES` bytes.
         unsafe { &*self.ptr.as_ptr().cast::<ShmSeqlockHeader>() }
     }
+
+    fn payload_atoms(&self) -> &[AtomicU8] {
+        // SAFETY: `self.ptr + SHM_HEADER_BYTES` is valid for `self.payload_capacity` bytes,
+        // and `AtomicU8` has identical size and alignment (1) to `u8`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.ptr.as_ptr().add(SHM_HEADER_BYTES).cast::<AtomicU8>(),
+                self.payload_capacity,
+            )
+        }
+    }
+}
+
+/// Validates an `SCM_RIGHTS` SHM file descriptor via `fstat(2)` (`S_IFREG`, unlinked,
+/// owned by current euid, mode `0600`, and size within `SHM_HEADER_BYTES + OWOR_HEADER_BYTES..=MAX_SHM_BYTES`).
+pub(crate) fn validate_shm_fd(fd: RawFd) -> Result<usize, PrintError> {
+    // SAFETY: `libc::stat` is a plain C POD struct valid when zero-initialized.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is valid writable storage for the duration of `fstat`.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(PrintError::Io(io::Error::last_os_error()));
+    }
+
+    let file_type = st.st_mode & libc::S_IFMT;
+    if file_type != libc::S_IFREG {
+        return Err(PrintError::ProtocolError(format!(
+            "expected S_IFREG for received SHM FD, got mode {:#o}",
+            st.st_mode
+        )));
+    }
+    if st.st_nlink != 0 {
+        return Err(PrintError::ProtocolError(format!(
+            "received SHM FD must be unlinked (st_nlink == 0), got {}",
+            st.st_nlink
+        )));
+    }
+    // SAFETY: `geteuid()` is thread-safe and infallible.
+    let expected_uid = unsafe { libc::geteuid() };
+    if st.st_uid != expected_uid {
+        return Err(PrintError::ProtocolError(format!(
+            "received SHM FD uid {} does not match current euid {expected_uid}",
+            st.st_uid
+        )));
+    }
+    let perm = u32::from(st.st_mode) & 0o7777;
+    if perm != 0o600 {
+        return Err(PrintError::ProtocolError(format!(
+            "received SHM FD mode must be 0600, got {perm:#o}"
+        )));
+    }
+
+    let total_len = usize::try_from(st.st_size).map_err(|_| {
+        PrintError::ProtocolError(format!("invalid negative SHM st_size {}", st.st_size))
+    })?;
+    let min_len = SHM_HEADER_BYTES + OWOR_HEADER_BYTES;
+    if total_len < min_len {
+        return Err(PrintError::ProtocolError(format!(
+            "received SHM FD too small ({total_len} B; need >= {min_len} B)"
+        )));
+    }
+    if total_len > MAX_SHM_BYTES {
+        return Err(PrintError::ProtocolError(format!(
+            "received SHM FD size ({total_len} B) exceeds limit ({MAX_SHM_BYTES} B)"
+        )));
+    }
+    Ok(total_len)
 }
 
 impl Drop for ShmCameraWriter {

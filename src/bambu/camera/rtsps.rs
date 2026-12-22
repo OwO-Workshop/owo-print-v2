@@ -296,7 +296,9 @@ pub(crate) async fn start_rtsps_stream(
             }
         }
 
-        drop(decoder);
+        if let Some(dec) = decoder {
+            let _ = tokio::task::spawn_blocking(move || drop(dec)).await;
+        }
         cseq = cseq.saturating_add(1);
         let _ = write_rtsp_session_request(
             reader.get_mut(),

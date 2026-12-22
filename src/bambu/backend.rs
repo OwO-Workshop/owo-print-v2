@@ -10,8 +10,8 @@ use tokio::sync::watch;
 
 use crate::bambu::camera::{
     BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig, BambuCameraStreamer,
-    DEFAULT_SHM_CAMERA_HEIGHT, DEFAULT_SHM_CAMERA_WIDTH, MAX_FRAME_BYTES, RtspsDecoderMode,
-    resolve_camera_protocol,
+    DEFAULT_SHM_CAMERA_HEIGHT, DEFAULT_SHM_CAMERA_WIDTH, MAX_FRAME_BYTES, ResolvedCameraProtocol,
+    RtspsDecoderMode, resolve_camera_protocol,
 };
 use crate::bambu::ftps::{BambuFtpsConfig, BambuFtpsUploader};
 use crate::bambu::mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};
@@ -89,10 +89,12 @@ impl BambuLanBackend {
             pin.clone(),
         )?;
         camera_cfg.max_frame_bytes = camera_max_frame_bytes;
-        camera_cfg.decoder_mode = RtspsDecoderMode::AutoVideoToolboxRgba {
-            width: DEFAULT_SHM_CAMERA_WIDTH,
-            height: DEFAULT_SHM_CAMERA_HEIGHT,
-        };
+        if camera_cfg.resolved_protocol() == ResolvedCameraProtocol::Rtsps322 {
+            camera_cfg.decoder_mode = RtspsDecoderMode::AutoVideoToolboxRgba {
+                width: DEFAULT_SHM_CAMERA_WIDTH,
+                height: DEFAULT_SHM_CAMERA_HEIGHT,
+            };
+        }
         camera_cfg.validate()?;
 
         Self::new(
@@ -110,18 +112,6 @@ impl BambuLanBackend {
             camera_cfg,
             credentials,
         )
-    }
-
-    /// Returns the configured camera decoder mode.
-    #[must_use]
-    pub fn camera_decoder_mode(&self) -> &RtspsDecoderMode {
-        &self.camera.config().decoder_mode
-    }
-
-    /// Returns the configured camera maximum frame byte cap.
-    #[must_use]
-    pub const fn camera_max_frame_bytes(&self) -> usize {
-        self.camera.config().max_frame_bytes
     }
 
     /// Starts an on-demand live camera stream and spawns a background pump writing `OWOR` RGBA8
@@ -240,13 +230,24 @@ mod tests {
             BambuLanBackend::from_profile(&profile("")?, Arc::new(InMemoryCredentialStore::new()))?;
         assert!(format!("{default_ports:?}").contains("port: 322"));
         assert_eq!(
-            default_ports.camera_decoder_mode(),
-            &RtspsDecoderMode::AutoVideoToolboxRgba {
+            default_ports.camera.config().decoder_mode,
+            RtspsDecoderMode::AutoVideoToolboxRgba {
                 width: DEFAULT_SHM_CAMERA_WIDTH,
                 height: DEFAULT_SHM_CAMERA_HEIGHT,
             }
         );
-        assert!(default_ports.camera_max_frame_bytes() >= 16 * 1024 * 1024);
+        assert!(default_ports.camera.config().max_frame_bytes >= 16 * 1024 * 1024);
+
+        // Legacy :6000 cameras must not be forced into RGBA dimension caps.
+        let legacy_low_cap = BambuLanBackend::from_profile_with_camera_max_bytes(
+            &profile("camera_port = 6000")?,
+            Arc::new(InMemoryCredentialStore::new()),
+            2 * 1024 * 1024,
+        )?;
+        assert_eq!(
+            legacy_low_cap.camera.config().decoder_mode,
+            RtspsDecoderMode::AutoVideoToolbox
+        );
         Ok(())
     }
 }

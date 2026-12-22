@@ -4,10 +4,10 @@
 //! `hello` -> `service.register` -> `state.publish` -> reactive `state.publish` + `service.call`
 //! loop, with exponential-backoff reconnection and graceful `SIGTERM`/`SIGINT` shutdown.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -21,13 +21,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
-use crate::core::backend::{CameraFrameStream, PrinterBackend};
+use crate::core::backend::CameraFrameStream;
 use crate::core::domain::PrinterTelemetry;
 use crate::core::error::PrintError;
 use crate::service::{
     PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, print_ability_manifest,
 };
-use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm};
+use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm, validate_shm_fd};
 
 /// `owo-ctl` v2 protocol identifier.
 pub const OWO_CTL_PROTOCOL: &str = "owo-ctl";
@@ -56,7 +56,7 @@ pub const PRINT_CAMERA_STREAM_PURPOSE: &str = "print_camera";
 /// Expected POSIX file descriptor kind verified via `fstat(2)` on `SCM_RIGHTS` receipt,
 /// matching `owo-ctl/src/stream.rs` (`StreamFdKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StreamFdKind {
+enum StreamFdKind {
     Socket,
     Shm,
     Blob,
@@ -70,51 +70,6 @@ pub trait CameraStreamProvider: Send + Sync {
         &self,
         printer_id: Option<&str>,
     ) -> Result<CameraFrameStream, PrintError>;
-}
-
-/// Registry mapping printer IDs to `PrinterBackend`s for `stream.open` camera handoffs.
-#[derive(Default)]
-pub struct CameraBackendRegistry {
-    backends: BTreeMap<String, Arc<dyn PrinterBackend>>,
-    default_printer_id: Option<String>,
-}
-
-impl CameraBackendRegistry {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register(&mut self, printer_id: impl Into<String>, backend: Arc<dyn PrinterBackend>) {
-        let id = printer_id.into();
-        if self.default_printer_id.is_none() {
-            self.default_printer_id = Some(id.clone());
-        }
-        self.backends.insert(id, backend);
-    }
-}
-
-#[async_trait]
-impl CameraStreamProvider for CameraBackendRegistry {
-    async fn start_camera_stream(
-        &self,
-        printer_id: Option<&str>,
-    ) -> Result<CameraFrameStream, PrintError> {
-        let backend = match printer_id {
-            Some(id) => self.backends.get(id).ok_or_else(|| {
-                PrintError::ConfigError(format!("unknown printer_id '{id}' for camera stream"))
-            })?,
-            None => self
-                .default_printer_id
-                .as_deref()
-                .and_then(|id| self.backends.get(id))
-                .or_else(|| self.backends.values().next())
-                .ok_or_else(|| {
-                    PrintError::ConfigError("no printer backend configured for camera stream".to_owned())
-                })?,
-        };
-        backend.start_camera_stream().await
-    }
 }
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -377,35 +332,12 @@ fn set_fd_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn set_nosigpipe_best_effort(fd: RawFd) -> io::Result<()> {
-    let one: libc::c_int = 1;
-    // SAFETY: `SO_NOSIGPIPE` accepts a `c_int` boolean option value.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&raw const one).cast::<libc::c_void>(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTCONN)) {
-        return Ok(());
-    }
-    Err(err)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn set_nosigpipe_best_effort(_fd: RawFd) -> io::Result<()> {
-    Ok(())
-}
-
 fn verify_received_fd_kind(fd: RawFd, expected: StreamFdKind) -> io::Result<()> {
+    if expected == StreamFdKind::Shm {
+        return validate_shm_fd(fd)
+            .map(|_| ())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()));
+    }
     // SAFETY: `libc::stat` is plain C POD valid when zeroed.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `st` is valid writable memory for `fstat`.
@@ -418,36 +350,10 @@ fn verify_received_fd_kind(fd: RawFd, expected: StreamFdKind) -> io::Result<()> 
             if file_type != libc::S_IFSOCK {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("expected S_IFSOCK for Socket stream FD, got mode {:#o}", st.st_mode),
-                ));
-            }
-        }
-        StreamFdKind::Shm => {
-            if file_type != libc::S_IFREG {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("expected S_IFREG for Shm stream FD, got mode {:#o}", st.st_mode),
-                ));
-            }
-            if st.st_nlink != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("shm FD must be unlinked (st_nlink == 0), got {}", st.st_nlink),
-                ));
-            }
-            // SAFETY: `geteuid()` is infallible and thread-safe.
-            let expected_uid = unsafe { libc::geteuid() };
-            if st.st_uid != expected_uid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("shm FD uid {} does not match euid {expected_uid}", st.st_uid),
-                ));
-            }
-            let perm = u32::from(st.st_mode) & 0o7777;
-            if perm != 0o600 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("shm FD mode must be 0600, got {perm:#o}"),
+                    format!(
+                        "expected S_IFSOCK for Socket stream FD, got mode {:#o}",
+                        st.st_mode
+                    ),
                 ));
             }
         }
@@ -455,7 +361,10 @@ fn verify_received_fd_kind(fd: RawFd, expected: StreamFdKind) -> io::Result<()> 
             if file_type != libc::S_IFREG {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("expected S_IFREG for Blob stream FD, got mode {:#o}", st.st_mode),
+                    format!(
+                        "expected S_IFREG for Blob stream FD, got mode {:#o}",
+                        st.st_mode
+                    ),
                 ));
             }
             // SAFETY: `F_GETFL` takes no variadic argument.
@@ -470,73 +379,9 @@ fn verify_received_fd_kind(fd: RawFd, expected: StreamFdKind) -> io::Result<()> 
                 ));
             }
         }
+        StreamFdKind::Shm => {}
     }
     Ok(())
-}
-
-/// Sends `payload` (`>= 1` B) accompanied by exactly one POSIX file descriptor via `SCM_RIGHTS`,
-/// matching `owo-ctl/src/stream.rs::send_stream_fd`.
-pub fn send_stream_fd(
-    sock_fd: RawFd,
-    payload: &[u8],
-    fd: BorrowedFd<'_>,
-) -> Result<usize, DaemonError> {
-    if payload.is_empty() {
-        return Err(DaemonError::Protocol(
-            "SCM_RIGHTS sendmsg requires at least 1 byte of payload".to_owned(),
-        ));
-    }
-    set_nosigpipe_best_effort(sock_fd)?;
-
-    let mut iov = libc::iovec {
-        iov_base: payload.as_ptr() as *mut libc::c_void,
-        iov_len: payload.len(),
-    };
-    let fd_bytes = size_of::<RawFd>() as libc::c_uint;
-    // SAFETY: `CMSG_SPACE` is a pure size calculation.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
-    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(size_of::<u64>())];
-
-    // SAFETY: `msghdr` is a plain C POD struct valid when zeroed.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = cmsg_space as _;
-
-    // SAFETY: `msg_control` is 8-byte aligned and sized via `CMSG_SPACE`.
-    let Some(cmsg_nn) = NonNull::new(unsafe { libc::CMSG_FIRSTHDR(&msg) }) else {
-        return Err(DaemonError::Protocol(
-            "CMSG_FIRSTHDR returned null while building SCM_RIGHTS message".to_owned(),
-        ));
-    };
-    let cmsg = cmsg_nn.as_ptr();
-    let raw_fd = fd.as_raw_fd();
-    // SAFETY: `cmsg` points within `cmsg_buf` with room for one `RawFd`.
-    unsafe {
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes) as _;
-        ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), raw_fd);
-    }
-
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_NOSIGNAL;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-
-    loop {
-        // SAFETY: `msg`, `iov`, `payload`, and `cmsg_buf` remain live across `sendmsg`.
-        let rc = unsafe { libc::sendmsg(sock_fd, &msg, flags) };
-        if rc >= 0 {
-            return Ok(rc as usize);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(DaemonError::Io(err));
-    }
 }
 
 fn try_recv_stream_fd(
@@ -675,19 +520,7 @@ fn try_recv_stream_fd(
     };
 
     verify_received_fd_kind(fd.as_raw_fd(), expected_kind)?;
-    if expected_kind == StreamFdKind::Socket {
-        set_nosigpipe_best_effort(fd.as_raw_fd())?;
-    }
     Ok((received_bytes, fd))
-}
-
-/// Receives `>= 1` B of payload and exactly one `SCM_RIGHTS` FD synchronously (blocking or non-blocking).
-pub fn recv_stream_fd(
-    sock_fd: RawFd,
-    buf: &mut [u8],
-    expected_kind: StreamFdKind,
-) -> Result<(usize, OwnedFd), DaemonError> {
-    try_recv_stream_fd(sock_fd, buf, expected_kind).map_err(DaemonError::Io)
 }
 
 async fn recv_stream_fd_async(
@@ -763,7 +596,12 @@ struct ActiveCameraStreams {
 }
 
 impl ActiveCameraStreams {
+    fn prune_finished(&mut self) {
+        self.streams.retain(|_, active| !active.task.is_finished());
+    }
+
     fn attach(&mut self, stream_id: u32, stream: ActiveCameraStream) {
+        self.prune_finished();
         if let Some(prev) = self.streams.insert(stream_id, stream) {
             prev.stop();
         }
@@ -781,7 +619,8 @@ impl ActiveCameraStreams {
         }
     }
 
-    fn can_accept(&self, stream_id: u32) -> bool {
+    fn can_accept(&mut self, stream_id: u32) -> bool {
+        self.prune_finished();
         self.streams.contains_key(&stream_id) || self.streams.len() < MAX_CAMERA_SHM_STREAMS
     }
 }
@@ -831,7 +670,13 @@ async fn handle_inbound_stream_open(
         }
     };
 
-    if n != 4 || u32::from_be_bytes(tag) != stream_id {
+    if n != 4 {
+        drop(fd);
+        return Err(DaemonError::Protocol(format!(
+            "expected 4-byte stream_id tag on stream.open stream_id={stream_id}, got {n} bytes"
+        )));
+    }
+    if u32::from_be_bytes(tag) != stream_id {
         drop(fd);
         return Ok(());
     }
@@ -840,6 +685,10 @@ async fn handle_inbound_stream_open(
         return Ok(());
     }
     let Some(printer_id) = parse_print_camera_purpose(params) else {
+        drop(fd);
+        return Ok(());
+    };
+    let Some(provider) = camera_provider.map(Arc::clone) else {
         drop(fd);
         return Ok(());
     };
@@ -857,10 +706,6 @@ async fn handle_inbound_stream_open(
             eprintln!("owo-printd: rejecting invalid SHM FD for stream_id={stream_id}: {err}");
             return Ok(());
         }
-    };
-
-    let Some(provider) = camera_provider.map(Arc::clone) else {
-        return Ok(());
     };
 
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -919,7 +764,33 @@ async fn send_request_expect_ok(
                 let ts_ms = resp.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
                 write_json_frame(stream, &json!({ "type": "pong", "ts_ms": ts_ms })).await?;
             }
-            Some("notify") => {}
+            Some("notify") => {
+                // Drain trailing SCM_RIGHTS FD if a `stream.open` arrives before the main loop
+                // so frame boundaries stay synchronized.
+                if resp.get("method").and_then(Value::as_str) == Some("stream.open")
+                    && let Some(params) = resp.get("params").and_then(Value::as_object)
+                    && let Some(expected_kind) = resolve_stream_fd_kind(params)
+                {
+                    let mut tag = [0u8; 4];
+                    let (n, fd) = tokio::time::timeout(
+                        STREAM_FD_RECV_TIMEOUT,
+                        recv_stream_fd_async(stream, &mut tag, expected_kind),
+                    )
+                    .await
+                    .map_err(|_| {
+                        DaemonError::Protocol(
+                            "timed out draining stream.open SCM_RIGHTS FD during handshake"
+                                .to_owned(),
+                        )
+                    })??;
+                    drop(fd);
+                    if n != 4 {
+                        return Err(DaemonError::Protocol(format!(
+                            "expected 4-byte stream_id tag while draining stream.open, got {n}"
+                        )));
+                    }
+                }
+            }
             Some("res") if resp.get("id").and_then(Value::as_u64) == Some(id) => {
                 let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 if !ok {

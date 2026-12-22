@@ -100,13 +100,6 @@ pub enum RtspsDecoderMode {
     RawAnnexB,
     /// Pipe demuxed Annex-B NALUs into an explicit local decoder binary path (JPEG output).
     CustomBinary(PathBuf),
-    /// Pipe demuxed Annex-B NALUs into an explicit local decoder binary path emitting raw RGBA8
-    /// (`width * height * 4` bytes per frame).
-    CustomBinaryRgba {
-        path: PathBuf,
-        width: u32,
-        height: u32,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -196,15 +189,7 @@ impl BambuCameraConfig {
                 validate_custom_decoder_path(path)?;
             }
             RtspsDecoderMode::AutoVideoToolboxRgba { width, height } => {
-                validate_rgba_dimensions(width, height, self.max_frame_bytes)?;
-            }
-            RtspsDecoderMode::CustomBinaryRgba {
-                ref path,
-                width,
-                height,
-            } => {
-                validate_custom_decoder_path(path)?;
-                validate_rgba_dimensions(width, height, self.max_frame_bytes)?;
+                let _ = checked_rgba_frame_len(width, height, self.max_frame_bytes)?;
             }
             RtspsDecoderMode::AutoVideoToolbox | RtspsDecoderMode::RawAnnexB => {}
         }
@@ -229,11 +214,11 @@ fn validate_custom_decoder_path(path: &std::path::Path) -> Result<(), PrintError
     Ok(())
 }
 
-fn validate_rgba_dimensions(
+pub(super) fn checked_rgba_frame_len(
     width: u32,
     height: u32,
     max_frame_bytes: usize,
-) -> Result<(), PrintError> {
+) -> Result<usize, PrintError> {
     if width == 0 || height == 0 {
         return Err(PrintError::ConfigError(
             "camera RGBA decoder dimensions must be non-zero".to_owned(),
@@ -251,7 +236,7 @@ fn validate_rgba_dimensions(
             "camera RGBA frame size ({frame_bytes} bytes) exceeds max_frame_bytes ({max_frame_bytes})"
         )));
     }
-    Ok(())
+    Ok(frame_bytes)
 }
 
 pub struct BambuCameraStreamer {

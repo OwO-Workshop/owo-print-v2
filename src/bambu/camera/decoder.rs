@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use super::legacy_6000::JPEG_SOI;
 use super::sdp::RtspsVideoCodec;
-use super::{RtspsDecoderMode, current_timestamp_ms};
+use super::{RtspsDecoderMode, checked_rgba_frame_len, current_timestamp_ms};
 use crate::core::{CameraFrame, CameraFrameFormat, PrintError};
 
 const DECODER_PIPE_QUEUE_CAPACITY: usize = 4;
@@ -354,8 +354,10 @@ impl Drop for ChildKillGuard {
 }
 
 pub(super) struct PipedVideoToolboxDecoder {
-    stdin_tx: mpsc::Sender<Vec<u8>>,
+    // Declared before `stdin_tx` so `Drop` sets `stopping = true` and kills the child before
+    // closing stdin, avoiding spurious unexpected-exit diagnostics on intentional teardown.
     _child_guard: ChildKillGuard,
+    stdin_tx: mpsc::Sender<Vec<u8>>,
 }
 
 impl PipedVideoToolboxDecoder {
@@ -404,31 +406,15 @@ pub(super) fn spawn_videotoolbox_decoder(
                 .collect(),
             None,
         ),
-        RtspsDecoderMode::CustomBinaryRgba {
-            path,
-            width,
-            height,
-        } => (
-            path.as_path(),
-            build_ffmpeg_videotoolbox_rgba_args(codec, *width, *height),
-            Some((*width, *height)),
-        ),
     };
 
-    if let Some((width, height)) = rgba_dims {
-        let frame_len = usize::try_from(width)
-            .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| {
-                PrintError::ProtocolError("RGBA decoder frame size overflows usize".to_owned())
-            })?;
-        if frame_len == 0 || frame_len > max_frame_bytes {
-            return Err(PrintError::ProtocolError(format!(
-                "RGBA decoder frame size ({frame_len} B) outside 1..={max_frame_bytes}"
-            )));
+    let rgba_spec = match rgba_dims {
+        Some((width, height)) => {
+            let frame_len = checked_rgba_frame_len(width, height, max_frame_bytes)?;
+            Some((width, height, frame_len))
         }
-    }
+        None => None,
+    };
 
     let spawn_res = Command::new(binary_path)
         .args(&args)
@@ -506,10 +492,7 @@ pub(super) fn spawn_videotoolbox_decoder(
     std::thread::Builder::new()
         .name("owo-rtsps-vt-out".to_owned())
         .spawn(move || {
-            let exit_reason: String = if let Some((width, height)) = rgba_dims {
-                let frame_len = (width as usize)
-                    .saturating_mul(height as usize)
-                    .saturating_mul(4);
+            let exit_reason: String = if let Some((width, height, frame_len)) = rgba_spec {
                 loop {
                     let mut frame_buf = vec![0u8; frame_len];
                     match child_stdout.read_exact(&mut frame_buf) {
@@ -562,6 +545,7 @@ pub(super) fn spawn_videotoolbox_decoder(
                                 return;
                             }
                         },
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(err) => {
                             break format!("VideoToolbox decoder stdout read failed: {err}");
                         }
@@ -643,11 +627,7 @@ mod tests {
         }
 
         let (tx, mut rx) = mpsc::channel(2);
-        let mode = RtspsDecoderMode::CustomBinaryRgba {
-            path: script,
-            width: 4,
-            height: 4,
-        };
+        let mode = RtspsDecoderMode::CustomBinary(script);
         let _decoder = spawn_videotoolbox_decoder(&mode, RtspsVideoCodec::H264, 1024, tx)?;
         let item = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
             .await

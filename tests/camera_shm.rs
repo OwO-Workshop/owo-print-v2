@@ -4,7 +4,9 @@
 //! seqlock verification, `stream.close` / disconnect teardown, and mock TLS RTSPS (`:322`)
 //! keep-alive, stall timeout, and `TEARDOWN`.
 
-use std::os::fd::AsRawFd;
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,8 +18,8 @@ use owo_printd::bambu::camera::{
 };
 use owo_printd::core::{CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
 use owo_printd::daemon::{
-    CameraStreamProvider, StreamFdKind, read_json_frame, recv_stream_fd,
-    run_daemon_session_with_camera, send_stream_fd, write_json_frame,
+    CameraStreamProvider, MAX_CAMERA_SHM_STREAMS, read_json_frame, run_daemon_session_with_camera,
+    write_json_frame,
 };
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::PrintService;
@@ -32,6 +34,42 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Test-only `SCM_RIGHTS` sender mirroring `owod/src/hub.rs` -> `owo-ctl/src/stream.rs`.
+fn send_stream_fd(sock_fd: RawFd, payload: &[u8], fd: BorrowedFd<'_>) -> TestResult<usize> {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let fd_bytes = size_of::<RawFd>() as libc::c_uint;
+    // SAFETY: `CMSG_SPACE` is a pure size calculation.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
+    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(size_of::<u64>())];
+    // SAFETY: `msghdr` is a plain C POD struct valid when zeroed.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_space as _;
+    // SAFETY: `msg_control` is 8-byte aligned and sized via `CMSG_SPACE`.
+    let cmsg_nn = NonNull::new(unsafe { libc::CMSG_FIRSTHDR(&msg) })
+        .ok_or("CMSG_FIRSTHDR returned null")?;
+    let cmsg = cmsg_nn.as_ptr();
+    let raw_fd = fd.as_raw_fd();
+    // SAFETY: `cmsg` points within `cmsg_buf` with room for one `RawFd`.
+    unsafe {
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes) as _;
+        ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), raw_fd);
+    }
+    // SAFETY: `msg`, `iov`, `payload`, and `cmsg_buf` stay live across `sendmsg`.
+    let rc = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(rc as usize)
+}
 
 struct SyntheticRgbaCameraProvider {
     width: u32,
@@ -432,22 +470,108 @@ async fn owod_stream_open_handles_mismatched_tag_non_shm_fd_and_fails_closed_on_
     Ok(())
 }
 
+#[tokio::test]
+async fn owod_stream_open_prunes_finished_camera_tasks_across_max_streams() -> TestResult {
+    struct FailThenSucceedProvider {
+        fail_first: usize,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CameraStreamProvider for FailThenSucceedProvider {
+        async fn start_camera_stream(
+            &self,
+            _printer_id: Option<&str>,
+        ) -> Result<CameraFrameStream, PrintError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < self.fail_first {
+                return Err(PrintError::LanLiveviewDisabled("offline".to_owned()));
+            }
+            let (tx, rx) = mpsc::channel(2);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(CameraFrame {
+                        format: CameraFrameFormat::Rgba,
+                        bytes: vec![0x55; 4 * 4 * 4],
+                        timestamp_ms: 99_999,
+                        width: Some(4),
+                        height: Some(4),
+                    }))
+                    .await;
+                sleep(Duration::from_secs(5)).await;
+            });
+            Ok(rx)
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "owo-printd-cam-prune-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let models = ModelLibrary::open(dir.join("models"))?;
+    let svc = Arc::new(PrintService::new(models));
+    let provider = Arc::new(FailThenSucceedProvider {
+        fail_first: MAX_CAMERA_SHM_STREAMS + 2,
+        calls: AtomicUsize::new(0),
+    });
+    let (mut hub, daemon_sock) = UnixStream::pair()?;
+
+    let daemon_task = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        let provider: Arc<dyn CameraStreamProvider> = provider.clone();
+        async move { run_daemon_session_with_camera(daemon_sock, svc, Some(provider)).await }
+    });
+
+    perform_mock_owod_handshake(&mut hub).await?;
+
+    let shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
+    for idx in 1..=(MAX_CAMERA_SHM_STREAMS as u32 + 2) {
+        write_json_frame(
+            &mut hub,
+            &json!({
+                "type": "notify",
+                "method": "stream.open",
+                "params": { "stream_id": idx, "purpose": "print_camera", "fd_kind": "shm" }
+            }),
+        )
+        .await?;
+        send_stream_fd(hub.as_raw_fd(), &idx.to_be_bytes(), shm.fd())?;
+        // Wait for the ping/pong round-trip so the spawned failure task completes before next open.
+        assert_ping_pong(&mut hub, u64::from(idx)).await?;
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    // Next stream.open MUST succeed (proving finished slots were pruned and never leaked).
+    let final_id = MAX_CAMERA_SHM_STREAMS as u32 + 3;
+    write_json_frame(
+        &mut hub,
+        &json!({
+            "type": "notify",
+            "method": "stream.open",
+            "params": { "stream_id": final_id, "purpose": "print_camera", "fd_kind": "shm" }
+        }),
+    )
+    .await?;
+    send_stream_fd(hub.as_raw_fd(), &final_id.to_be_bytes(), shm.fd())?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && shm.seq() < 2 {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        shm.seq() >= 2,
+        "expected camera frame after pruning finished tasks"
+    );
+
+    drop(hub);
+    timeout(Duration::from_secs(2), daemon_task).await???;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 #[test]
-fn recv_stream_fd_rejects_non_shm_kind_and_zero_fds_without_leaking() -> TestResult {
-    let (a, b) = std::os::unix::net::UnixStream::pair()?;
-    let (s1, _s2) = std::os::unix::net::UnixStream::pair()?;
-
-    // Sending a socket FD when receiver expects Shm must fail closed.
-    send_stream_fd(
-        a.as_raw_fd(),
-        &5u32.to_be_bytes(),
-        std::os::fd::AsFd::as_fd(&s1),
-    )?;
-    let mut tag = [0u8; 4];
-    let err = recv_stream_fd(b.as_raw_fd(), &mut tag, StreamFdKind::Shm);
-    assert!(err.is_err());
-
-    // Unit-level RTSP Session/TEARDOWN & stderr tail assertions exported cleanly.
+fn rtsp_session_teardown_and_stderr_tail_helpers_enforce_bounds() -> TestResult {
     let info = parse_rtsp_session_header("LIVE555;timeout=40")?;
     assert_eq!(info.session_id, "LIVE555");
     assert_eq!(keepalive_interval(info.timeout_secs), Duration::from_secs(20));
@@ -455,7 +579,12 @@ fn recv_stream_fd_rejects_non_shm_kind_and_zero_fds_without_leaking() -> TestRes
         keepalive_interval(None),
         Duration::from_secs(DEFAULT_RTSP_KEEPALIVE_SECS)
     );
-    let td = format_rtsp_session_request("TEARDOWN", "rtsps://192.168.1.50:322/streaming/live/1", 11, "LIVE555");
+    let td = format_rtsp_session_request(
+        "TEARDOWN",
+        "rtsps://192.168.1.50:322/streaming/live/1",
+        11,
+        "LIVE555",
+    );
     assert!(td.starts_with("TEARDOWN "));
     assert!(td.contains("Session: LIVE555\r\n"));
 
