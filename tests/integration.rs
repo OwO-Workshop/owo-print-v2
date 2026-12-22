@@ -426,6 +426,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
         model: "h2c".to_owned(),
         backend: Arc::clone(&printer) as Arc<dyn PrinterBackend>,
     });
+    svc.set_profiles_dir(base.join("profiles/h2c"));
     svc.set_slicer(Arc::new(MockSlicer));
     let svc = Arc::new(svc);
 

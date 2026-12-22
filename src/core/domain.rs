@@ -720,9 +720,10 @@ impl AmsMapping {
         if !self.ams_mapping2.is_empty() {
             self.ams_mapping2.iter().copied().any(AmsSlotRef::is_ams_slot)
         } else {
-            self.ams_mapping.iter().copied().any(|idx| {
-                idx != LEGACY_UNUSED_AMS_INDEX && idx != i32::from(EXTERNAL_SPOOL_TRAY_ID)
-            })
+            self.ams_mapping
+                .iter()
+                .copied()
+                .any(|idx| (0..=MAX_LEGACY_FLAT_INDEX).contains(&idx))
         }
     }
 
@@ -976,6 +977,13 @@ mod tests {
             slot_id: 4,
         }])
         .is_err());
+
+        // Invalid legacy indices must never be treated as valid AMS slots.
+        let invalid_legacy = AmsMapping {
+            ams_mapping: vec![-2, 252, 255, 999],
+            ams_mapping2: Vec::new(),
+        };
+        assert!(!invalid_legacy.uses_ams());
         Ok(())
     }
 }

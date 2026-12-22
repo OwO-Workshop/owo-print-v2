@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tier 1 + Tier 2/4 tests for `PrintService` H2C slicing presets, unique canonical output paths,
+//! Tier 2/4 tests for `PrintService` H2C slicing presets, unique canonical output paths,
 //! manifest retention, `model_settings` per-part filament staging, per-model `TempCaps`,
-//! fail-closed pre-upload `.gcode.3mf` safety verification, external spool `(254, 254)`,
-//! AMS HT (`ams_id >= 128`) `ams_mapping2`, default AMS tray selection, and Vortek slot planning.
+//! fail-closed pre-upload `.gcode.3mf` safety verification (including adversarial G-code smuggling),
+//! external spool `(254, 254)`, AMS HT (`ams_id >= 128`) `ams_mapping2`, default AMS tray selection,
+//! Vortek slot planning, and JSON `null` optional argument handling.
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,14 +17,13 @@ use async_trait::async_trait;
 use owo_printd::core::backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
 use owo_printd::core::domain::{
     AmsMapping, AmsSlotRef, AmsUnit, FilamentTray, GcodeState, NozzleState, PrinterCommand,
-    PrinterModel, PrinterTelemetry, UploadTarget, UploadedProjectFile, VortekRackState, VortekSlot,
+    PrinterTelemetry, UploadTarget, UploadedProjectFile, VortekRackState, VortekSlot,
 };
 use owo_printd::core::error::PrintError;
-use owo_printd::core::safety::TempCaps;
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{PrintService, PrinterEntry};
 use owo_printd::slicer::{
-    FilamentUsage, ModelInfo, ProjectSettingsSummary, SliceOutput, SliceRequest,
+    FilamentUsage, ModelInfo, PlateThumbnail, ProjectSettingsSummary, SliceOutput, SliceRequest,
     SlicedArchiveManifest, SlicedPlateManifest, SlicerBackend, SlicerError, SlicerKind,
     SlicerProbe,
 };
@@ -123,8 +123,8 @@ const CLEAN_H2C_GCODE: &str = concat!(
     "M203 X500 Y500 Z20\n",
     "M211 X0 Y0 Z0\n",
     "M500\n",
-    "M104 S220 T0 ; PLA nozzle target\n",
-    "M109 S220 T0\n",
+    "M104 T0 S220 ; PLA nozzle target (extruder before temp)\n",
+    "M109 T0 S220\n",
     "M140 S60 ; textured PEI bed\n",
     "M190 S60\n",
     "M141 S40 ; active chamber\n",
@@ -138,6 +138,7 @@ struct RecordingPrinterBackend {
     telem_tx: watch::Sender<Option<PrinterTelemetry>>,
     commands: Mutex<Vec<PrinterCommand>>,
     uploads: Mutex<Vec<String>>,
+    uploaded_bytes: Mutex<Vec<Vec<u8>>>,
 }
 
 impl RecordingPrinterBackend {
@@ -147,6 +148,7 @@ impl RecordingPrinterBackend {
             telem_tx,
             commands: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
+            uploaded_bytes: Mutex::new(Vec::new()),
         }
     }
 
@@ -156,6 +158,13 @@ impl RecordingPrinterBackend {
 
     fn recorded_uploads(&self) -> Vec<String> {
         self.uploads.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn uploaded_byte_counts(&self) -> Vec<usize> {
+        self.uploaded_bytes
+            .lock()
+            .map(|g| g.iter().map(Vec::len).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -182,19 +191,26 @@ impl PrinterBackend for RecordingPrinterBackend {
 
     async fn upload_3mf(
         &self,
-        _file: File,
+        mut file: File,
         target: UploadTarget,
         _plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
-        on_progress(512, 512);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut buf)
+            .map_err(|e| PrintError::ProtocolError(e.to_string()))?;
+        let n = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        on_progress(n, n);
         if let Ok(mut guard) = self.uploads.lock() {
             guard.push(target.remote_filename.clone());
+        }
+        if let Ok(mut guard) = self.uploaded_bytes.lock() {
+            guard.push(buf);
         }
         Ok(UploadedProjectFile {
             remote_path: format!("/cache/{}", target.remote_filename),
             project_url: format!("ftp:///cache/{}", target.remote_filename),
-            bytes_written: 512,
+            bytes_written: n,
             sha256_hex: "a".repeat(64),
         })
     }
@@ -311,7 +327,12 @@ fn sample_manifest() -> SlicedArchiveManifest {
                 used_for_object: Some(true),
                 used_for_support: Some(false),
             }],
-            thumbnail: None,
+            thumbnail: Some(PlateThumbnail {
+                entry_name: "Metadata/plate_1.png".to_owned(),
+                width: 64,
+                height: 64,
+                png_bytes: vec![0u8; 4096],
+            }),
         }],
         project_settings: Some(ProjectSettingsSummary {
             printer_model: Some("Bambu Lab H2C".to_owned()),
@@ -395,52 +416,6 @@ fn json_map(value: Value) -> Result<Map<String, Value>, Box<dyn std::error::Erro
     }
 }
 
-#[test]
-fn domain_ams_mapping_external_spool_and_ams_ht() -> Result<(), PrintError> {
-    let ext = AmsMapping::from_slot_refs_auto(vec![AmsSlotRef::external_spool()])?;
-    assert!(!ext.uses_ams(), "(254, 254) external spool must have uses_ams == false");
-    assert_eq!(ext.ams_mapping, vec![254]);
-    assert_eq!(ext.ams_mapping2, vec![AmsSlotRef::external_spool()]);
-
-    let ht = AmsMapping::from_slot_refs_auto(vec![AmsSlotRef {
-        ams_id: 128,
-        slot_id: 0,
-    }])?;
-    assert!(ht.uses_ams(), "AMS HT (128, 0) must have uses_ams == true");
-    assert!(ht.ams_mapping.is_empty(), "AMS HT must omit legacy flat ams_mapping");
-    assert_eq!(
-        ht.ams_mapping2,
-        vec![AmsSlotRef {
-            ams_id: 128,
-            slot_id: 0
-        }]
-    );
-
-    // Malformed half-sentinels must be rejected fail-closed.
-    assert!(AmsMapping::from_slot_refs_auto(vec![AmsSlotRef { ams_id: 254, slot_id: 0 }]).is_err());
-    assert!(AmsMapping::from_slot_refs_auto(vec![AmsSlotRef { ams_id: 0, slot_id: 254 }]).is_err());
-    assert!(AmsMapping::from_slot_refs_auto(vec![AmsSlotRef { ams_id: 255, slot_id: 0 }]).is_err());
-    Ok(())
-}
-
-#[test]
-fn per_model_temp_caps_enforced_distinctly() {
-    let h2c = TempCaps::for_model(&PrinterModel::H2C);
-    assert_eq!((h2c.nozzle_c, h2c.bed_c, h2c.chamber_c), (350, 120, 65));
-
-    let x1c = TempCaps::for_model(&PrinterModel::X1C);
-    assert_eq!((x1c.nozzle_c, x1c.bed_c, x1c.chamber_c), (300, 120, 0));
-
-    let p1s = TempCaps::for_model(&PrinterModel::P1S);
-    assert_eq!((p1s.nozzle_c, p1s.bed_c, p1s.chamber_c), (300, 100, 0));
-
-    let a1_mini = TempCaps::for_model(&PrinterModel::A1Mini);
-    assert_eq!((a1_mini.nozzle_c, a1_mini.bed_c, a1_mini.chamber_c), (300, 80, 0));
-
-    let unknown = TempCaps::for_model_name("mystery-printer");
-    assert_eq!((unknown.nozzle_c, unknown.bed_c, unknown.chamber_c), (300, 100, 0));
-}
-
 #[tokio::test]
 async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_settings()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -452,7 +427,8 @@ async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_se
     )));
 
     let mut svc = PrintService::new(models);
-    svc.set_profiles_dir(tmp.path().join("profiles/h2c"));
+    // Passing parent `profiles/` dir must consistently seed into `profiles/h2c/`.
+    svc.set_profiles_dir(tmp.path().join("profiles"));
     svc.set_slicer(Arc::clone(&slicer) as Arc<dyn SlicerBackend>);
     svc.register_printer(PrinterEntry {
         id: "h2c-1".to_owned(),
@@ -461,13 +437,20 @@ async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_se
         backend: Arc::clone(&printer) as Arc<dyn PrinterBackend>,
     });
 
-    // Slice twice consecutively without explicit output_path -> unique canonical paths, no collision,
-    // H2C presets wired, arrange=Some(true), ensure_on_bed=true, manifest retained, default AMS tray picked.
+    // Slice twice consecutively (second call passes explicit JSON nulls for optional fields).
     let res1 = svc
         .handle_call("print.slice", &json_map(json!({ "model": "benchy" }))?)
         .await?;
     let res2 = svc
-        .handle_call("print.slice", &json_map(json!({ "model": "benchy" }))?)
+        .handle_call(
+            "print.slice",
+            &json_map(json!({
+                "model": "benchy",
+                "output_path": null,
+                "part_filaments": null,
+                "use_ams": null,
+            }))?,
+        )
         .await?;
 
     let out1 = res1["output_path"].as_str().ok_or("missing output_path 1")?;
@@ -476,11 +459,12 @@ async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_se
     assert!(Path::new(out1).is_file());
     assert!(Path::new(out2).is_file());
 
-    // Manifest metadata must be retained in print.slice response.
-    assert_eq!(res1["manifest"]["plate_count"], json!(1));
+    // Manifest metadata must be retained in print.slice response with raw thumbnail bytes stripped.
+    assert_eq!(res1["manifest"]["plates"].as_array().map(Vec::len), Some(1));
     assert_eq!(res1["manifest"]["total_prediction_secs"], json!(1840));
     assert_eq!(res1["manifest"]["total_weight_grams"], json!(13.25));
     assert_eq!(res1["manifest"]["plates"][0]["layer_count"], json!(240));
+    assert_eq!(res1["manifest"]["plates"][0]["thumbnail"], Value::Null);
 
     // Omitting `color` must auto-select the loaded AMS tray (0, 0).
     assert_eq!(res1["matched_tray"]["ams_id"], json!(0));
@@ -491,9 +475,22 @@ async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_se
     assert_eq!(res1["slot_plan"]["use_ams"], json!(true));
     assert_eq!(res1["slot_plan"]["assignments"][0]["hotend_index"], json!(0));
 
-    // Verify SliceRequest arguments passed to slicer.
+    // Passing `use_ams: false` must suppress AMS tray selection and AMS slot_plan.
+    let res_no_ams = svc
+        .handle_call(
+            "print.slice",
+            &json_map(json!({ "model": "benchy", "use_ams": false }))?,
+        )
+        .await?;
+    let out_no_ams = res_no_ams["output_path"]
+        .as_str()
+        .ok_or("missing output_path no_ams")?;
+    assert!(res_no_ams.get("matched_tray").is_none());
+    assert!(res_no_ams.get("slot_plan").is_none());
+
+    // Verify SliceRequest arguments passed to slicer and consistent `profiles/h2c/` seeding.
     let reqs = slicer.recorded_requests();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 3);
     for req in &reqs {
         assert_eq!(req.arrange, Some(true), "arrange must be Some(true)");
         assert!(req.ensure_on_bed, "ensure_on_bed must be true");
@@ -501,12 +498,17 @@ async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_se
         assert_eq!(req.filament_files.len(), 1, "must pass filament H2C preset");
         assert!(req.settings_files.iter().all(|p| p.is_file()));
         assert!(req.filament_files.iter().all(|p| p.is_file()));
+        assert!(
+            req.settings_files[0].starts_with(tmp.path().join("profiles/h2c")),
+            "presets must seed consistently under profiles/h2c/, got {:?}",
+            req.settings_files[0]
+        );
     }
 
     // Verify model_settings.rs per-part filament staging on a plain two-object .3mf.
     let two_part_3mf = tmp.path().join("two-part.3mf");
     write_plain_two_object_3mf(&two_part_3mf)?;
-    let _ = svc
+    let res_parts = svc
         .handle_call(
             "print.slice",
             &json_map(json!({
@@ -515,6 +517,9 @@ async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_se
             }))?,
         )
         .await?;
+    let out_parts = res_parts["output_path"]
+        .as_str()
+        .ok_or("missing output_path parts")?;
     let captured = slicer.captured_model_settings();
     let xml = captured
         .last()
@@ -527,11 +532,14 @@ async fn call_slice_wires_h2c_presets_arrange_unique_paths_manifest_and_model_se
 
     let _ = fs::remove_file(out1);
     let _ = fs::remove_file(out2);
+    let _ = fs::remove_file(out_no_ams);
+    let _ = fs::remove_file(out_parts);
     Ok(())
 }
 
 #[tokio::test]
-async fn set_temperatures_enforces_per_printer_model_caps() -> Result<(), Box<dyn std::error::Error>> {
+async fn set_temperatures_enforces_per_printer_model_caps_and_null_args()
+-> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("temp-caps")?;
     let models = ModelLibrary::open(tmp.path().join("models"))?;
     let h2c_backend = Arc::new(RecordingPrinterBackend::new(None));
@@ -551,32 +559,35 @@ async fn set_temperatures_enforces_per_printer_model_caps() -> Result<(), Box<dy
         backend: Arc::clone(&x1c_backend) as Arc<dyn PrinterBackend>,
     });
 
-    // H2C allows 340 C nozzle and 60 C chamber.
+    // H2C allows 340 C nozzle, 60 C chamber, and accepts explicit JSON null for unset heaters.
     svc.handle_call(
         "print.set_temperatures",
         &json_map(json!({
             "printer_id": "h2c-lab",
             "nozzle_c": 340,
+            "bed_c": null,
             "chamber_c": 60,
+            "extruder_index": null,
         }))?,
     )
     .await?;
     assert_eq!(h2c_backend.recorded_commands().len(), 2);
 
     // X1C caps at 300 C nozzle and 0 C chamber -> 340 C must fail without sending any command!
-    let nozzle_err = svc
-        .handle_call(
+    assert!(
+        svc.handle_call(
             "print.set_temperatures",
             &json_map(json!({
                 "printer_id": "x1c-lab",
                 "nozzle_c": 340,
             }))?,
         )
-        .await;
-    assert!(nozzle_err.is_err(), "X1C must reject 340 C nozzle");
+        .await
+        .is_err()
+    );
 
-    let chamber_err = svc
-        .handle_call(
+    assert!(
+        svc.handle_call(
             "print.set_temperatures",
             &json_map(json!({
                 "printer_id": "x1c-lab",
@@ -584,8 +595,9 @@ async fn set_temperatures_enforces_per_printer_model_caps() -> Result<(), Box<dy
                 "chamber_c": 40,
             }))?,
         )
-        .await;
-    assert!(chamber_err.is_err(), "X1C must reject 40 C chamber");
+        .await
+        .is_err()
+    );
     assert!(
         x1c_backend.recorded_commands().is_empty(),
         "atomic validation must not send nozzle command when chamber cap fails"
@@ -595,7 +607,7 @@ async fn set_temperatures_enforces_per_printer_model_caps() -> Result<(), Box<dy
 }
 
 #[tokio::test]
-async fn pre_upload_safety_gate_blocks_overtemp_and_dangerous_gcode_while_clean_h2c_passes_twice()
+async fn pre_upload_safety_gate_blocks_overtemp_smuggling_symlinks_and_passes_clean_h2c_twice()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("safety-gate")?;
     let models = ModelLibrary::open(tmp.path().join("models"))?;
@@ -620,65 +632,83 @@ async fn pre_upload_safety_gate_blocks_overtemp_and_dangerous_gcode_while_clean_
         backend: Arc::clone(&x1c_backend) as Arc<dyn PrinterBackend>,
     });
 
-    // 1. Over-temp nozzle M104 S400 -> blocked before FTPS upload and MQTT start_job.
-    let overtemp_nozzle = tmp.path().join("overtemp-nozzle.gcode.3mf");
-    write_sliced_3mf(&overtemp_nozzle, 1, "M104 S400\nG1 X10 Y10\n", None, None)?;
-    assert!(
-        svc.handle_call(
-            "print.start_job",
-            &json_map(json!({ "printer_id": "h2c-lab", "file": overtemp_nozzle.display().to_string() }))?,
-        )
-        .await
-        .is_err()
-    );
+    // Adversarial & physical-safety G-code payloads that must ALL block before FTPS upload.
+    let oversized_line = format!("{}M3 S255\n", " ".repeat(5000));
+    let blocked_h2c_cases: Vec<(&str, &str)> = vec![
+        ("overtemp-nozzle.gcode.3mf", "M104 S400\nG1 X10 Y10\n"),
+        ("overtemp-extruder-first.gcode.3mf", "M104 T0 S400\nG1 X10 Y10\n"),
+        ("overtemp-m109-t1.gcode.3mf", "M109 T1 S380\nG1 X10 Y10\n"),
+        ("overtemp-bed.gcode.3mf", "M140 S150\nG1 X10 Y10\n"),
+        ("overtemp-chamber.gcode.3mf", "M141 S80\nG1 X10 Y10\n"),
+        ("laser-m3.gcode.3mf", "M104 S210\nM3 S255\nG1 X10 Y10\n"),
+        ("pid-cal-m303.gcode.3mf", "M104 S210\nM303 S200\nG1 X10 Y10\n"),
+        ("compact-nozzle.gcode.3mf", "M104S500\nG1 X10 Y10\n"),
+        ("compact-laser.gcode.3mf", "M3S255\nG1 X10 Y10\n"),
+        ("compact-s-then-t.gcode.3mf", "M104 S500T0\nG1 X10 Y10\n"),
+        ("compact-n-prefix.gcode.3mf", "N10M3 S255\nG1 X10 Y10\n"),
+        ("paren-splice.gcode.3mf", "M104(comment)S500\nG1 X10 Y10\n"),
+        ("negative-temp-masked.gcode.3mf", "M104 S-10\nM104 S210\n"),
+        ("non-finite-temp.gcode.3mf", "M104 Sinf\nM104 S210\n"),
+        ("cr-smuggling.gcode.3mf", "; innocent comment\rM3 S255\n"),
+        ("oversized-line.gcode.3mf", &oversized_line),
+    ];
 
-    // 2. Over-temp bed M140 S150 -> blocked before FTPS upload and MQTT start_job.
-    let overtemp_bed = tmp.path().join("overtemp-bed.gcode.3mf");
-    write_sliced_3mf(&overtemp_bed, 1, "M140 S150\nG1 X10 Y10\n", None, None)?;
-    assert!(
-        svc.handle_call(
-            "print.start_job",
-            &json_map(json!({ "printer_id": "h2c-lab", "file": overtemp_bed.display().to_string() }))?,
-        )
-        .await
-        .is_err()
-    );
+    for (name, gcode) in blocked_h2c_cases {
+        let path = tmp.path().join(name);
+        write_sliced_3mf(&path, 1, gcode, None, None)?;
+        let res = svc
+            .handle_call(
+                "print.start_job",
+                &json_map(json!({ "printer_id": "h2c-lab", "file": path.display().to_string() }))?,
+            )
+            .await;
+        assert!(res.is_err(), "expected pre-upload safety gate to block {name}");
+    }
 
-    // 3. Dangerous laser activation M3 S255 -> blocked fail-closed.
-    let laser_file = tmp.path().join("laser.gcode.3mf");
-    write_sliced_3mf(&laser_file, 1, "M104 S210\nM3 S255\nG1 X10 Y10\n", None, None)?;
-    assert!(
-        svc.handle_call(
-            "print.start_job",
-            &json_map(json!({ "printer_id": "h2c-lab", "file": laser_file.display().to_string() }))?,
-        )
-        .await
-        .is_err()
-    );
-
-    // 4. Dangerous calibration/PID autotune M303 S200 -> blocked fail-closed.
-    let cal_file = tmp.path().join("pid-cal.gcode.3mf");
-    write_sliced_3mf(&cal_file, 1, "M104 S210\nM303 S200\nG1 X10 Y10\n", None, None)?;
-    assert!(
-        svc.handle_call(
-            "print.start_job",
-            &json_map(json!({ "printer_id": "h2c-lab", "file": cal_file.display().to_string() }))?,
-        )
-        .await
-        .is_err()
-    );
-
-    // 5. Per-model ceiling: 320 C nozzle is valid on H2C (350 C) but MUST be blocked on X1C (300 C).
+    // Per-model ceiling: 320 C nozzle and 40 C chamber are valid on H2C but MUST fail on X1C.
     let pa_cf_320 = tmp.path().join("pacf-320.gcode.3mf");
-    write_sliced_3mf(&pa_cf_320, 1, "M104 S320\nM140 S100\nG1 X10 Y10\n", None, None)?;
+    write_sliced_3mf(&pa_cf_320, 1, "M104 T0 S320\nM140 S100\nG1 X10 Y10\n", None, None)?;
     assert!(
         svc.handle_call(
             "print.start_job",
             &json_map(json!({ "printer_id": "x1c-lab", "file": pa_cf_320.display().to_string() }))?,
         )
         .await
+        .is_err()
+    );
+    let x1c_chamber = tmp.path().join("x1c-chamber-40.gcode.3mf");
+    write_sliced_3mf(&x1c_chamber, 1, "M104 S220\nM141 S40\nG1 X10 Y10\n", None, None)?;
+    assert!(
+        svc.handle_call(
+            "print.start_job",
+            &json_map(json!({ "printer_id": "x1c-lab", "file": x1c_chamber.display().to_string() }))?,
+        )
+        .await
+        .is_err()
+    );
+
+    // O_NOFOLLOW symlink rejection and '..' traversal rejection.
+    let clean_target = tmp.path().join("clean-target.gcode.3mf");
+    write_sliced_3mf(&clean_target, 1, CLEAN_H2C_GCODE, None, None)?;
+    let link_path = tmp.path().join("symlink-job.gcode.3mf");
+    symlink(&clean_target, &link_path)?;
+    assert!(
+        svc.handle_call(
+            "print.start_job",
+            &json_map(json!({ "printer_id": "h2c-lab", "file": link_path.display().to_string() }))?,
+        )
+        .await
         .is_err(),
-        "320 C nozzle must be blocked on X1C (300 C cap)"
+        "symlink job file must be rejected fail-closed via O_NOFOLLOW"
+    );
+    assert!(
+        svc.handle_call(
+            "print.start_job",
+            &json_map(json!({ "printer_id": "h2c-lab", "file": "../escape.gcode.3mf" }))?,
+        )
+        .await
+        .is_err(),
+        "'..' path traversal must be rejected before remote fallback"
     );
 
     // Zero FTPS uploads and zero MQTT commands must have been emitted across all rejected jobs!
@@ -687,16 +717,22 @@ async fn pre_upload_safety_gate_blocks_overtemp_and_dangerous_gcode_while_clean_
     assert!(x1c_backend.recorded_uploads().is_empty());
     assert!(x1c_backend.recorded_commands().is_empty());
 
-    // 6. Clean H2C sliced G-code (with comments + M1002/M201/M203/M211/M500) passes TWICE consecutively.
+    // Clean H2C sliced G-code (including long ; config footer + M1002/M201/M203/M211/M500)
+    // passes TWICE consecutively.
+    let long_footer = format!("{CLEAN_H2C_GCODE}; machine_start_gcode = {}\n", "x".repeat(6000));
     let clean_1 = tmp.path().join("clean-h2c-1.gcode.3mf");
     let clean_2 = tmp.path().join("clean-h2c-2.gcode.3mf");
-    write_sliced_3mf(&clean_1, 1, CLEAN_H2C_GCODE, None, None)?;
-    write_sliced_3mf(&clean_2, 1, CLEAN_H2C_GCODE, None, None)?;
+    write_sliced_3mf(&clean_1, 1, &long_footer, None, None)?;
+    write_sliced_3mf(&clean_2, 1, &long_footer, None, None)?;
 
     let ok1 = svc
         .handle_call(
             "print.start_job",
-            &json_map(json!({ "printer_id": "h2c-lab", "file": clean_1.display().to_string() }))?,
+            &json_map(json!({
+                "printer_id": "h2c-lab",
+                "file": clean_1.display().to_string(),
+                "plate_index": null,
+            }))?,
         )
         .await?;
     let ok2 = svc
@@ -717,12 +753,11 @@ async fn pre_upload_safety_gate_blocks_overtemp_and_dangerous_gcode_while_clean_
 }
 
 #[tokio::test]
-async fn start_job_handles_external_spool_ams_ht_and_default_ams_mapping()
+async fn start_job_handles_external_spool_ams_ht_vortek_and_pre_upload_ams_validation()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("ams-mapping")?;
     let models = ModelLibrary::open(tmp.path().join("models"))?;
     let mut telem = h2c_telemetry_with_ams_and_vortek();
-    // Add an AMS HT unit at ams_id = 128, slot_id = 0.
     telem.ams_units.push(AmsUnit {
         id: 128,
         humidity_level: Some(1),
@@ -751,6 +786,27 @@ async fn start_job_handles_external_spool_ams_ht_and_default_ams_mapping()
     let clean_file = tmp.path().join("job.gcode.3mf");
     write_sliced_3mf(&clean_file, 1, CLEAN_H2C_GCODE, None, None)?;
 
+    // Invalid explicit AMS requests must fail BEFORE FTPS upload (0 uploads).
+    let invalid_requests = vec![
+        json!({ "file": clean_file.display().to_string(), "ams_id": 254, "slot_id": 254, "use_ams": true }),
+        json!({ "file": clean_file.display().to_string(), "ams_id": 0, "slot_id": 0, "use_ams": false }),
+        json!({ "file": clean_file.display().to_string(), "ams_id": 255, "slot_id": 255 }),
+        json!({ "file": clean_file.display().to_string(), "ams_id": 0, "slot_id": null }),
+        json!({ "file": clean_file.display().to_string(), "ams_id": 3, "slot_id": 2 }), // missing AMS unit
+    ];
+    for req in invalid_requests {
+        assert!(
+            svc.handle_call("print.start_job", &json_map(req.clone())?)
+                .await
+                .is_err(),
+            "expected invalid AMS request to fail: {req}"
+        );
+    }
+    assert!(
+        backend.recorded_uploads().is_empty(),
+        "invalid explicit AMS mappings must fail before FTPS upload"
+    );
+
     // 1. External spool (254, 254) must set use_ams: false!
     let ext_res = svc
         .handle_call(
@@ -763,21 +819,6 @@ async fn start_job_handles_external_spool_ams_ht_and_default_ams_mapping()
         )
         .await?;
     assert_eq!(ext_res["use_ams"], json!(false));
-
-    // Contradictory use_ams=true with (254, 254) must be rejected fail-closed.
-    assert!(
-        svc.handle_call(
-            "print.start_job",
-            &json_map(json!({
-                "file": clean_file.display().to_string(),
-                "ams_id": 254,
-                "slot_id": 254,
-                "use_ams": true,
-            }))?,
-        )
-        .await
-        .is_err()
-    );
 
     // 2. AMS HT (128, 0) must use ams_mapping2 with use_ams: true.
     let ht_res = svc
@@ -792,19 +833,52 @@ async fn start_job_handles_external_spool_ams_ht_and_default_ams_mapping()
         .await?;
     assert_eq!(ht_res["use_ams"], json!(true));
 
-    // 3. Omitting ams_id/slot_id on a printer with loaded AMS tray(s) auto-selects default AMS tray (0, 0).
+    // 3. Omitting ams_id/slot_id on a manifest-free archive auto-selects default AMS tray (0, 0).
     let def_res = svc
         .handle_call(
             "print.start_job",
-            &json_map(json!({
-                "file": clean_file.display().to_string(),
-            }))?,
+            &json_map(json!({ "file": clean_file.display().to_string() }))?,
         )
         .await?;
     assert_eq!(def_res["use_ams"], json!(true));
 
+    // 4. Full sliced .gcode.3mf with Metadata/slice_info.config + project_settings.config
+    // exercises Vortek slot planning (picking AMS HT 128:0 for PA-CF) and double-rewind FD upload.
+    let pacf_slice_info = r##"<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <plate>
+    <metadata key="index" value="1"/>
+    <filament id="1" type="PA-CF" color="#111111" used_g="18.0" group_id="0" nozzle_diameter="0.4"/>
+  </plate>
+</config>"##;
+    let pacf_settings = r#"{"printer_model":"Bambu Lab H2C","nozzle_temperature":["280"]}"#;
+    let vortek_file = tmp.path().join("vortek-pacf.gcode.3mf");
+    let vortek_file_len = {
+        write_sliced_3mf(
+            &vortek_file,
+            1,
+            CLEAN_H2C_GCODE,
+            Some(pacf_slice_info),
+            Some(pacf_settings),
+        )?;
+        usize::try_from(fs::metadata(&vortek_file)?.len())?
+    };
+
+    let vortek_res = svc
+        .handle_call(
+            "print.start_job",
+            &json_map(json!({ "file": vortek_file.display().to_string() }))?,
+        )
+        .await?;
+    assert_eq!(vortek_res["use_ams"], json!(true));
+    assert_eq!(
+        backend.uploaded_byte_counts().last().copied(),
+        Some(vortek_file_len),
+        "double-rewound FD must upload full archive byte-for-byte"
+    );
+
     let cmds = backend.recorded_commands();
-    assert_eq!(cmds.len(), 3);
+    assert_eq!(cmds.len(), 4);
 
     match &cmds[0] {
         PrinterCommand::StartProjectFile(req) => {
@@ -816,7 +890,6 @@ async fn start_job_handles_external_spool_ams_ht_and_default_ams_mapping()
         }
         other => return Err(format!("expected StartProjectFile, got {other:?}").into()),
     }
-
     match &cmds[1] {
         PrinterCommand::StartProjectFile(req) => {
             assert!(req.use_ams, "AMS HT (128, 0) must send use_ams=true");
@@ -830,7 +903,6 @@ async fn start_job_handles_external_spool_ams_ht_and_default_ams_mapping()
         }
         other => return Err(format!("expected StartProjectFile, got {other:?}").into()),
     }
-
     match &cmds[2] {
         PrinterCommand::StartProjectFile(req) => {
             assert!(req.use_ams, "default AMS tray selection must send use_ams=true");
@@ -844,6 +916,65 @@ async fn start_job_handles_external_spool_ams_ht_and_default_ams_mapping()
         }
         other => return Err(format!("expected StartProjectFile, got {other:?}").into()),
     }
+    match &cmds[3] {
+        PrinterCommand::StartProjectFile(req) => {
+            assert!(req.use_ams, "Vortek PA-CF plan must map to AMS HT (128, 0)");
+            assert_eq!(
+                req.ams_mapping,
+                Some(AmsMapping::from_v2_only(vec![AmsSlotRef {
+                    ams_id: 128,
+                    slot_id: 0,
+                }]))
+            );
+        }
+        other => return Err(format!("expected StartProjectFile, got {other:?}").into()),
+    }
+
+    // 5. Vortek safety error (abrasive PA-CF on stainless steel nozzle) MUST reject start_job
+    // instead of silently falling back to AMS tray (0, 0)!
+    let mut stainless_telem = h2c_telemetry_with_ams_and_vortek();
+    stainless_telem.nozzles[0].nozzle_type = "stainless_steel".to_owned();
+    if let Some(ref mut v) = stainless_telem.vortek {
+        v.slots[0].nozzle_type = "stainless_steel".to_owned();
+    }
+    stainless_telem.ams_units.push(AmsUnit {
+        id: 128,
+        humidity_level: Some(1),
+        temp_c: Some(45.0),
+        trays: vec![FilamentTray {
+            id: 0,
+            material: Some("PA-CF".to_owned()),
+            color_rgba: Some("111111FF".to_owned()),
+            remain_percent: Some(80),
+            nozzle_temp_min_c: Some(260),
+            nozzle_temp_max_c: Some(300),
+            bed_temp_c: Some(100),
+            tag_uid: None,
+        }],
+    });
+    let stainless_backend = Arc::new(RecordingPrinterBackend::new(Some(stainless_telem)));
+    svc.register_printer(PrinterEntry {
+        id: "h2c-stainless".to_owned(),
+        name: "H2C Stainless".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&stainless_backend) as Arc<dyn PrinterBackend>,
+    });
+
+    let err = svc
+        .handle_call(
+            "print.start_job",
+            &json_map(json!({
+                "printer_id": "h2c-stainless",
+                "file": vortek_file.display().to_string(),
+            }))?,
+        )
+        .await;
+    assert!(
+        err.is_err(),
+        "abrasive PA-CF on stainless nozzle must reject start_job instead of falling back to (0, 0)"
+    );
+    assert!(stainless_backend.recorded_uploads().is_empty());
+    assert!(stainless_backend.recorded_commands().is_empty());
 
     Ok(())
 }

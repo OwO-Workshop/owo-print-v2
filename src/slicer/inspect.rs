@@ -597,6 +597,8 @@ pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
     let mut chunk = [0u8; GCODE_STREAM_CHUNK_BYTES];
     let mut line_buf: Vec<u8> = Vec::with_capacity(256);
     let mut streamed: u64 = 0;
+    let mut in_semi_comment = false;
+    let mut prev_was_cr = false;
 
     loop {
         let read_n = entry.read(&mut chunk)?;
@@ -626,15 +628,43 @@ pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
         )?;
 
         for &byte in &chunk[..read_n] {
-            if byte == b'\n' {
+            if byte == b'\r' {
                 scan_gcode_line_bytes(&line_buf, forbidden, &mut report);
                 line_buf.clear();
-            } else if line_buf.len() < MAX_GCODE_SCAN_LINE_BYTES {
+                in_semi_comment = false;
+                prev_was_cr = true;
+            } else if byte == b'\n' {
+                if prev_was_cr && line_buf.is_empty() && !in_semi_comment {
+                    prev_was_cr = false;
+                    continue;
+                }
+                scan_gcode_line_bytes(&line_buf, forbidden, &mut report);
+                line_buf.clear();
+                in_semi_comment = false;
+                prev_was_cr = false;
+            } else {
+                prev_was_cr = false;
+                if in_semi_comment {
+                    continue;
+                }
+                if byte == b';' {
+                    in_semi_comment = true;
+                    continue;
+                }
+                if line_buf.len() >= MAX_GCODE_SCAN_LINE_BYTES {
+                    return Err(InspectError::MalformedMetadata {
+                        entry: target_name,
+                        detail: format!(
+                            "non-comment G-code line {} exceeds maximum length of {MAX_GCODE_SCAN_LINE_BYTES} bytes",
+                            report.lines_scanned.saturating_add(1)
+                        ),
+                    });
+                }
                 line_buf.push(byte);
             }
         }
     }
-    if !line_buf.is_empty() {
+    if !line_buf.is_empty() || in_semi_comment {
         scan_gcode_line_bytes(&line_buf, forbidden, &mut report);
     }
     if streamed == 0 {
@@ -658,8 +688,24 @@ pub fn scan_gcode_safety(
         plate_index,
         ..PlateGcodeSafetyReport::default()
     };
-    for line in gcode.lines() {
-        scan_gcode_line_str(line, forbidden, &mut report);
+    let bytes = gcode.as_bytes();
+    let mut start = 0;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\r' || bytes[idx] == b'\n' {
+            scan_gcode_line_str(&gcode[start..idx], forbidden, &mut report);
+            if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            start = idx;
+        } else {
+            idx += 1;
+        }
+    }
+    if start < bytes.len() {
+        scan_gcode_line_str(&gcode[start..], forbidden, &mut report);
     }
     report
 }
@@ -673,11 +719,21 @@ fn scan_gcode_line_bytes(
     scan_gcode_line_str(&line, forbidden, report);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HeaterKind {
     Nozzle,
     Bed,
     Chamber,
+}
+
+fn record_heater_temp(slot: &mut Option<f64>, temp: f64) {
+    *slot = Some(match *slot {
+        None => temp,
+        // Never allow a later safe reading to mask a prior negative or non-finite target.
+        Some(cur) if !cur.is_finite() || cur < 0.0 => cur,
+        Some(_) if !temp.is_finite() || temp < 0.0 => temp,
+        Some(cur) => cur.max(temp),
+    });
 }
 
 fn scan_gcode_line_str(
@@ -691,43 +747,93 @@ fn scan_gcode_line_str(
     let cleaned = strip_paren_comments(no_checksum);
 
     let mut active_heater: Option<HeaterKind> = None;
-    for tok in cleaned.split_ascii_whitespace() {
-        if let Some((letter, major)) = parse_gcode_command_head(tok) {
-            if forbidden.contains(&(letter, major))
-                && report.forbidden_commands.len() < MAX_FORBIDDEN_GCODE_HITS
-            {
-                report.forbidden_commands.push(ForbiddenGcodeHit {
-                    line_number: report.lines_scanned,
-                    command: tok.to_ascii_uppercase(),
-                    letter,
-                    major,
-                });
+    for raw_tok in cleaned.split_ascii_whitespace() {
+        let mut rest = raw_tok;
+        while !rest.is_empty() {
+            let bytes = rest.as_bytes();
+            let letter = bytes[0].to_ascii_uppercase() as char;
+            if !letter.is_ascii_alphabetic() {
+                break;
             }
-            active_heater = match (letter, major) {
-                ('M', 104 | 109) => Some(HeaterKind::Nozzle),
-                ('M', 140 | 190) => Some(HeaterKind::Bed),
-                ('M', 141 | 191) => Some(HeaterKind::Chamber),
-                _ => None,
-            };
-            continue;
-        }
+            let after_letter = &rest[1..];
 
-        if let Some(heater) = active_heater {
-            let mut chars = tok.chars();
-            if let Some(p_letter) = chars.next()
-                && matches!(p_letter, 'S' | 's' | 'R' | 'r')
-                && let Ok(temp) = chars.as_str().parse::<f64>()
-                && temp.is_finite()
+            // Scan contiguous numeric value `[+-]?[0-9.]*` right after the word letter.
+            let num_end = scan_gcode_number_prefix(after_letter);
+            let value_str = &after_letter[..num_end];
+
+            if value_str.is_empty() {
+                // Reject malformed/non-finite heater parameter targets (e.g., `M104 Sinf`, `M104 S`)
+                // fail-closed by recording `+inf`, while ignoring non-numeric text tokens on other commands.
+                if let Some(heater) = active_heater
+                    && matches!(letter, 'S' | 'R')
+                {
+                    let slot = match heater {
+                        HeaterKind::Nozzle => &mut report.peak_nozzle_temp_c,
+                        HeaterKind::Bed => &mut report.peak_bed_temp_c,
+                        HeaterKind::Chamber => &mut report.peak_chamber_temp_c,
+                    };
+                    record_heater_temp(slot, f64::INFINITY);
+                }
+                break;
+            }
+
+            let word = &rest[..1 + num_end];
+            if let Some((cmd_letter, major)) = parse_gcode_command_head(word) {
+                if forbidden.contains(&(cmd_letter, major))
+                    && report.forbidden_commands.len() < MAX_FORBIDDEN_GCODE_HITS
+                {
+                    report.forbidden_commands.push(ForbiddenGcodeHit {
+                        line_number: report.lines_scanned,
+                        command: word.to_ascii_uppercase(),
+                        letter: cmd_letter,
+                        major,
+                    });
+                }
+                // `T<n>` following `M104`/`M109` selects the target extruder and must not clear
+                // `active_heater` before the subsequent `S<temp>` / `R<temp>` parameter.
+                if !(cmd_letter == 'T' && active_heater == Some(HeaterKind::Nozzle)) {
+                    active_heater = match (cmd_letter, major) {
+                        ('M', 104 | 109) => Some(HeaterKind::Nozzle),
+                        ('M', 140 | 190) => Some(HeaterKind::Bed),
+                        ('M', 141 | 191) => Some(HeaterKind::Chamber),
+                        _ => None,
+                    };
+                }
+            } else if let Some(heater) = active_heater
+                && matches!(letter, 'S' | 'R')
             {
+                let parsed = value_str
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(f64::INFINITY);
                 let slot = match heater {
                     HeaterKind::Nozzle => &mut report.peak_nozzle_temp_c,
                     HeaterKind::Bed => &mut report.peak_bed_temp_c,
                     HeaterKind::Chamber => &mut report.peak_chamber_temp_c,
                 };
-                *slot = Some(slot.map_or(temp, |cur| cur.max(temp)));
+                record_heater_temp(slot, parsed);
             }
+
+            rest = &after_letter[num_end..];
         }
     }
+}
+
+fn scan_gcode_number_prefix(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+        if bytes[i].is_ascii_digit() {
+            has_digit = true;
+        }
+        i += 1;
+    }
+    if has_digit { i } else { 0 }
 }
 
 fn strip_paren_comments(input: &str) -> String {
@@ -738,7 +844,12 @@ fn strip_paren_comments(input: &str) -> String {
     let mut depth: u32 = 0;
     for ch in input.chars() {
         match ch {
-            '(' => depth = depth.saturating_add(1),
+            '(' => {
+                if depth == 0 {
+                    out.push(' ');
+                }
+                depth = depth.saturating_add(1);
+            }
             ')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => out.push(ch),
             _ => {}

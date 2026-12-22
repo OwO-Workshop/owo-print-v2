@@ -56,29 +56,22 @@ pub struct TempCaps {
 }
 
 impl TempCaps {
-    /// Returns the heater ceilings for `model`; unknown models get the conservative caps.
+    /// Returns the heater ceilings for `model`; unknown models get the conservative caps
+    /// (minimum ceiling across all supported Bambu Lab models: 300 C nozzle, 80 C bed, 0 C chamber).
     #[must_use]
     pub fn for_model(model: &PrinterModel) -> Self {
         let (nozzle_c, bed_c, chamber_c) = match model {
             PrinterModel::H2C | PrinterModel::H2D => (350, 120, 65),
             PrinterModel::X1E => (300, 120, 65),
             PrinterModel::X1C => (300, 120, 0),
-            PrinterModel::P1S | PrinterModel::P1P | PrinterModel::A1 | PrinterModel::Unknown(_) => {
-                (300, 100, 0)
-            }
-            PrinterModel::A1Mini => (300, 80, 0),
+            PrinterModel::P1S | PrinterModel::P1P | PrinterModel::A1 => (300, 100, 0),
+            PrinterModel::A1Mini | PrinterModel::Unknown(_) => (300, 80, 0),
         };
         Self {
             nozzle_c,
             bed_c,
             chamber_c,
         }
-    }
-
-    /// Parses a model identifier string and returns its per-model heater ceilings.
-    #[must_use]
-    pub fn for_model_name(raw: &str) -> Self {
-        Self::for_model(&PrinterModel::parse(raw))
     }
 
     /// Validates a nozzle target against `0..=nozzle_c`, returning it as whole degrees.
@@ -297,12 +290,15 @@ mod tests {
         assert!(a1_mini.validate_bed(85.0).is_err());
         assert_eq!(a1_mini.validate_bed(80.0)?, 80);
 
-        let unknown = TempCaps::for_model_name("custom-model");
+        let unknown = TempCaps::for_model(&PrinterModel::parse("custom-model"));
         assert_eq!(
             (unknown.nozzle_c, unknown.bed_c, unknown.chamber_c),
-            (300, 100, 0)
+            (300, 80, 0)
         );
-        assert_eq!(TempCaps::for_model_name("bambu-h2c"), TempCaps::for_model(&PrinterModel::H2C));
+        assert_eq!(
+            TempCaps::for_model(&PrinterModel::parse("bambu-h2c")),
+            TempCaps::for_model(&PrinterModel::H2C)
+        );
         Ok(())
     }
 }
