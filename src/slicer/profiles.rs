@@ -143,7 +143,19 @@ fn seed_one_preset(root: &Path, rel: &str, contents: &str) -> Result<PathBuf, Pl
                     })?;
                     Ok(target)
                 }
-                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => Ok(target),
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&target).map_err(|source| PlateError::Io {
+                        path: target.clone(),
+                        source,
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(PlateError::UnsafePath {
+                            path: target,
+                            reason: "preset path must be a regular non-symlink file".to_owned(),
+                        });
+                    }
+                    Ok(target)
+                }
                 Err(source) => Err(PlateError::Io {
                     path: target,
                     source,
@@ -588,14 +600,26 @@ fn flatten_one(
                 path.display()
             ))
         })?;
-    let has_inherits = fields
-        .get("inherits")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    let has_include = fields
-        .get("include")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
+    let has_inherits = match fields.get("inherits") {
+        None => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => {
+            return Err(preset_err(format!(
+                "preset '{}' 'inherits' must be a string",
+                path.display()
+            )));
+        }
+    };
+    let has_include = match fields.get("include") {
+        None => false,
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(_) => {
+            return Err(preset_err(format!(
+                "preset '{}' 'include' must be an array of strings",
+                path.display()
+            )));
+        }
+    };
     if !has_inherits && !has_include {
         return Ok(path.to_path_buf());
     }

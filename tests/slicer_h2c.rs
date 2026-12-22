@@ -464,9 +464,16 @@ fn rejects_unsliced_3mf_and_scans_plate_gcode_safety() -> Result<(), Box<dyn std
     let h2c_caps = TempCaps::for_model(&PrinterModel::H2C);
     assert!(report.validate_against(&h2c_caps).is_err());
 
-    // Excess temperature detection against H2C TempCaps (350/120/65 C)
-    let overtemp = scan_gcode_safety(1, "M104 S360\nM140 S60\n", SLICE_GCODE_FORBIDDEN_COMMANDS);
+    // Excess temperature detection against H2C TempCaps (350/120/65 C), including Marlin checksums
+    // and multi-command smuggling lines (e.g. `G28 M303 S200` / `G1 X0 M104 S360*42`).
+    let overtemp = scan_gcode_safety(
+        1,
+        "N10 G1 X0 M104 S360*42\nG28 M303 S200\nM140 S60\n",
+        SLICE_GCODE_FORBIDDEN_COMMANDS,
+    );
     assert_eq!(overtemp.peak_nozzle_temp_c, Some(360.0));
+    assert_eq!(overtemp.forbidden_commands.len(), 1);
+    assert_eq!(overtemp.forbidden_commands[0].command, "M303");
     assert!(overtemp.validate_against(&h2c_caps).is_err());
 
     let safe = scan_gcode_safety(

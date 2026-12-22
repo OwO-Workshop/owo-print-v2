@@ -277,6 +277,11 @@ pub fn inspect_3mf_with_options(
     path: &Path,
     options: &InspectOptions,
 ) -> Result<SlicedArchiveManifest, InspectError> {
+    let (file, archive_size) = open_validated_archive(path, &options.limits)?;
+    inspect_3mf_reader(file, archive_size, options)
+}
+
+fn open_validated_archive(path: &Path, limits: &InspectLimits) -> Result<(File, u64), InspectError> {
     if path.as_os_str().is_empty()
         || has_control_or_nul(path.as_os_str())
         || path.components().any(|c| matches!(c, Component::ParentDir))
@@ -298,10 +303,10 @@ pub fn inspect_3mf_with_options(
             detail: "archive path is not a regular file".to_owned(),
         });
     }
-    if sym_meta.len() > options.limits.max_archive_file_bytes {
+    if sym_meta.len() > limits.max_archive_file_bytes {
         return Err(InspectError::ArchiveTooLarge {
             actual_bytes: sym_meta.len(),
-            max_bytes: options.limits.max_archive_file_bytes,
+            max_bytes: limits.max_archive_file_bytes,
         });
     }
 
@@ -314,23 +319,14 @@ pub fn inspect_3mf_with_options(
         });
     }
 
-    inspect_3mf_reader(file, file_meta.len(), options)
+    Ok((file, file_meta.len()))
 }
 
-pub fn inspect_3mf_reader<R: Read + Seek>(
-    reader: R,
+fn index_validated_zip_entries<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     archive_size_bytes: u64,
-    options: &InspectOptions,
-) -> Result<SlicedArchiveManifest, InspectError> {
-    let limits = &options.limits;
-    if archive_size_bytes > limits.max_archive_file_bytes {
-        return Err(InspectError::ArchiveTooLarge {
-            actual_bytes: archive_size_bytes,
-            max_bytes: limits.max_archive_file_bytes,
-        });
-    }
-
-    let mut archive = ZipArchive::new(reader)?;
+    limits: &InspectLimits,
+) -> Result<HashMap<String, usize>, InspectError> {
     if archive.len() > limits.max_zip_entry_count {
         return Err(InspectError::TooManyEntries {
             count: archive.len(),
@@ -379,6 +375,24 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
         entry_indices.insert(name, i);
     }
+    Ok(entry_indices)
+}
+
+pub fn inspect_3mf_reader<R: Read + Seek>(
+    reader: R,
+    archive_size_bytes: u64,
+    options: &InspectOptions,
+) -> Result<SlicedArchiveManifest, InspectError> {
+    let limits = &options.limits;
+    if archive_size_bytes > limits.max_archive_file_bytes {
+        return Err(InspectError::ArchiveTooLarge {
+            actual_bytes: archive_size_bytes,
+            max_bytes: limits.max_archive_file_bytes,
+        });
+    }
+
+    let mut archive = ZipArchive::new(reader)?;
+    let entry_indices = index_validated_zip_entries(&mut archive, archive_size_bytes, limits)?;
 
     let mut manifest = SlicedArchiveManifest::default();
     let mut cumulative_bytes: u64 = 0;
@@ -536,42 +550,9 @@ pub fn inspect_plate_gcode_safety(
     plate_index: u32,
     forbidden: &[(char, u32)],
 ) -> Result<PlateGcodeSafetyReport, InspectError> {
-    if path.as_os_str().is_empty()
-        || has_control_or_nul(path.as_os_str())
-        || path.components().any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(InspectError::ZipTraversal {
-            entry: path.display().to_string(),
-        });
-    }
-    let sym_meta = fs::symlink_metadata(path)?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(InspectError::ZipSymlink {
-            entry: path.display().to_string(),
-        });
-    }
-    if !sym_meta.is_file() {
-        return Err(InspectError::MalformedMetadata {
-            entry: path.display().to_string(),
-            detail: "archive path is not a regular file".to_owned(),
-        });
-    }
     let limits = InspectLimits::default();
-    if sym_meta.len() > limits.max_archive_file_bytes {
-        return Err(InspectError::ArchiveTooLarge {
-            actual_bytes: sym_meta.len(),
-            max_bytes: limits.max_archive_file_bytes,
-        });
-    }
-    let file = File::open(path)?;
-    let file_meta = file.metadata()?;
-    if !file_meta.is_file() {
-        return Err(InspectError::MalformedMetadata {
-            entry: path.display().to_string(),
-            detail: "opened archive is not a regular file".to_owned(),
-        });
-    }
-    inspect_plate_gcode_safety_reader(file, file_meta.len(), plate_index, forbidden, &limits)
+    let (file, archive_size) = open_validated_archive(path, &limits)?;
+    inspect_plate_gcode_safety_reader(file, archive_size, plate_index, forbidden, &limits)
 }
 
 /// Streaming reader variant of [`inspect_plate_gcode_safety`] with bounded memory and ZIP-bomb
@@ -597,56 +578,15 @@ pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
     }
 
     let mut archive = ZipArchive::new(reader)?;
-    if archive.len() > limits.max_zip_entry_count {
-        return Err(InspectError::TooManyEntries {
-            count: archive.len(),
-            max_entries: limits.max_zip_entry_count,
-        });
-    }
-
+    let entry_indices = index_validated_zip_entries(&mut archive, archive_size_bytes, limits)?;
     let target_name = format!("Metadata/plate_{plate_index}.gcode");
-    let mut target_idx: Option<usize> = None;
-    let mut seen_case_folded: HashSet<String> = HashSet::with_capacity(archive.len());
-    for i in 0..archive.len() {
-        let entry = archive.by_index_raw(i)?;
-        let name = entry.name()?.into_owned();
-        validate_zip_entry_name(&name)?;
-        if !seen_case_folded.insert(name.to_ascii_lowercase()) {
-            return Err(InspectError::MalformedMetadata {
-                entry: name,
-                detail: "duplicate ZIP entry name rejected fail-closed".to_owned(),
-            });
-        }
-        let is_unix_symlink = entry
-            .unix_mode()
-            .is_some_and(|mode| (mode & UNIX_FILE_TYPE_MASK) == UNIX_SYMLINK_MODE);
-        if entry.is_symlink() || is_unix_symlink {
-            return Err(InspectError::ZipSymlink { entry: name });
-        }
-        if entry.compressed_size() > archive_size_bytes {
-            return Err(InspectError::ZipBombExceeded {
-                entry: name,
-                detail: format!(
-                    "declared compressed size {} exceeds archive size {archive_size_bytes}",
-                    entry.compressed_size()
-                ),
-            });
-        }
-        check_compression_ratio(
-            &name,
-            entry.size(),
-            entry.compressed_size(),
-            limits.max_compression_ratio,
-        )?;
-        if name == target_name {
-            target_idx = Some(i);
-        }
-    }
-
-    let gcode_idx = target_idx.ok_or_else(|| InspectError::MalformedMetadata {
-        entry: target_name.clone(),
-        detail: "plate G-code entry not found in archive".to_owned(),
-    })?;
+    let gcode_idx = entry_indices
+        .get(&target_name)
+        .copied()
+        .ok_or_else(|| InspectError::MalformedMetadata {
+            entry: target_name.clone(),
+            detail: "plate G-code entry not found in archive".to_owned(),
+        })?;
 
     let mut entry = archive.by_index(gcode_idx)?;
     let compressed_size = entry.compressed_size();
@@ -733,6 +673,13 @@ fn scan_gcode_line_bytes(
     scan_gcode_line_str(&line, forbidden, report);
 }
 
+#[derive(Clone, Copy)]
+enum HeaterKind {
+    Nozzle,
+    Bed,
+    Chamber,
+}
+
 fn scan_gcode_line_str(
     raw_line: &str,
     forbidden: &[(char, u32)],
@@ -740,59 +687,44 @@ fn scan_gcode_line_str(
 ) {
     report.lines_scanned = report.lines_scanned.saturating_add(1);
     let no_semi = raw_line.split(';').next().unwrap_or("");
-    let cleaned = strip_paren_comments(no_semi);
-    let mut tokens = cleaned.split_ascii_whitespace();
-    let Some(first) = tokens.next() else {
-        return;
-    };
-    // Skip optional N<line> prefix used by some G-code dialects.
-    let cmd_tok = if first
-        .as_bytes()
-        .first()
-        .is_some_and(|&b| b == b'N' || b == b'n')
-        && first[1..].bytes().all(|b| b.is_ascii_digit())
-    {
-        let Some(next) = tokens.next() else {
-            return;
-        };
-        next
-    } else {
-        first
-    };
+    let no_checksum = no_semi.split('*').next().unwrap_or("");
+    let cleaned = strip_paren_comments(no_checksum);
 
-    let Some((letter, major)) = parse_gcode_command_head(cmd_tok) else {
-        return;
-    };
-
-    if forbidden.contains(&(letter, major))
-        && report.forbidden_commands.len() < MAX_FORBIDDEN_GCODE_HITS
-    {
-        report.forbidden_commands.push(ForbiddenGcodeHit {
-            line_number: report.lines_scanned,
-            command: cmd_tok.to_ascii_uppercase(),
-            letter,
-            major,
-        });
-    }
-
-    let target_slot = match (letter, major) {
-        ('M', 104 | 109) => Some(&mut report.peak_nozzle_temp_c),
-        ('M', 140 | 190) => Some(&mut report.peak_bed_temp_c),
-        ('M', 141 | 191) => Some(&mut report.peak_chamber_temp_c),
-        _ => None,
-    };
-
-    if let Some(peak) = target_slot {
-        for param in tokens {
-            let mut chars = param.chars();
-            let Some(p_letter) = chars.next() else {
-                continue;
+    let mut active_heater: Option<HeaterKind> = None;
+    for tok in cleaned.split_ascii_whitespace() {
+        if let Some((letter, major)) = parse_gcode_command_head(tok) {
+            if forbidden.contains(&(letter, major))
+                && report.forbidden_commands.len() < MAX_FORBIDDEN_GCODE_HITS
+            {
+                report.forbidden_commands.push(ForbiddenGcodeHit {
+                    line_number: report.lines_scanned,
+                    command: tok.to_ascii_uppercase(),
+                    letter,
+                    major,
+                });
+            }
+            active_heater = match (letter, major) {
+                ('M', 104 | 109) => Some(HeaterKind::Nozzle),
+                ('M', 140 | 190) => Some(HeaterKind::Bed),
+                ('M', 141 | 191) => Some(HeaterKind::Chamber),
+                _ => None,
             };
-            if matches!(p_letter, 'S' | 's' | 'R' | 'r')
+            continue;
+        }
+
+        if let Some(heater) = active_heater {
+            let mut chars = tok.chars();
+            if let Some(p_letter) = chars.next()
+                && matches!(p_letter, 'S' | 's' | 'R' | 'r')
                 && let Ok(temp) = chars.as_str().parse::<f64>()
                 && temp.is_finite()
             {
-                *peak = Some(peak.map_or(temp, |cur| cur.max(temp)));
+                let slot = match heater {
+                    HeaterKind::Nozzle => &mut report.peak_nozzle_temp_c,
+                    HeaterKind::Bed => &mut report.peak_bed_temp_c,
+                    HeaterKind::Chamber => &mut report.peak_chamber_temp_c,
+                };
+                *slot = Some(slot.map_or(temp, |cur| cur.max(temp)));
             }
         }
     }
