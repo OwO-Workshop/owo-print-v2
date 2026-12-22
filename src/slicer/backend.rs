@@ -20,10 +20,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::slicer::discovery::{SlicerBinary, SlicerKind, has_control_or_nul};
-use crate::slicer::error::SlicerError;
+use crate::slicer::error::{PlateError, SlicerError};
 use crate::slicer::inspect::{InspectOptions, SlicedArchiveManifest, inspect_3mf_with_options};
 use crate::slicer::pgroup::{GroupSlot, caught_signal, install_signal_forwarding, kill_group};
-use crate::slicer::profiles::flatten_presets_for_bundle;
+use crate::slicer::profiles::{check_presets, flatten_presets_for_bundle};
 
 pub const DEFAULT_SLICE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 15;
@@ -161,6 +161,20 @@ impl SliceRequest {
             staging_root: None,
         }
     }
+
+    /// Creates a `SliceRequest` with a unique canonical `.gcode.3mf` output path inside `output_dir`.
+    pub fn with_unique_output_in(
+        input_models: Vec<PathBuf>,
+        output_dir: &Path,
+    ) -> Result<Self, SlicerError> {
+        let stem = input_models
+            .first()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("sliced");
+        let output_path = unique_slice_output_path(output_dir, stem)?;
+        Ok(Self::new(input_models, output_path))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -174,6 +188,7 @@ pub struct SliceOutput {
 #[derive(Debug, Clone)]
 pub struct ArgvBuilder {
     action: BatchAction,
+    slicer_kind: SlicerKind,
     data_dir: Option<PathBuf>,
     settings_files: Vec<PathBuf>,
     filament_files: Vec<PathBuf>,
@@ -191,6 +206,7 @@ impl ArgvBuilder {
     pub fn new(action: BatchAction) -> Self {
         Self {
             action,
+            slicer_kind: SlicerKind::Auto,
             data_dir: None,
             settings_files: Vec::new(),
             filament_files: Vec::new(),
@@ -210,11 +226,21 @@ impl ArgvBuilder {
         output_dir: PathBuf,
         export_filename: String,
     ) -> Self {
+        Self::from_slice_request_for_kind(request, SlicerKind::Auto, output_dir, export_filename)
+    }
+
+    pub fn from_slice_request_for_kind(
+        request: &SliceRequest,
+        slicer_kind: SlicerKind,
+        output_dir: PathBuf,
+        export_filename: String,
+    ) -> Self {
         Self {
             action: BatchAction::SliceAndExport {
                 plate_target: request.plate_target,
                 export_filename,
             },
+            slicer_kind,
             data_dir: request.data_dir.clone(),
             settings_files: request.settings_files.clone(),
             filament_files: request.filament_files.clone(),
@@ -227,6 +253,11 @@ impl ArgvBuilder {
             output_dir: Some(output_dir),
             input_models: request.input_models.clone(),
         }
+    }
+
+    pub fn slicer_kind(mut self, kind: SlicerKind) -> Self {
+        self.slicer_kind = kind;
+        self
     }
 
     pub fn data_dir(mut self, dir: PathBuf) -> Self {
@@ -313,8 +344,11 @@ impl ArgvBuilder {
 
         if let Some(ref bed) = self.bed_type {
             let cli_val = bed.as_cli_value()?;
-            argv.push(OsString::from("--curr-bed-type"));
-            argv.push(OsString::from(cli_val));
+            // BambuStudio CLI does not accept `--curr-bed-type`.
+            if self.slicer_kind != SlicerKind::BambuStudio {
+                argv.push(OsString::from("--curr-bed-type"));
+                argv.push(OsString::from(cli_val));
+            }
         }
 
         if let Some(orient) = self.orient {
@@ -598,12 +632,18 @@ impl SlicerBackend for CliSlicerBackend {
     }
 
     fn probe(&self) -> Result<SlicerProbe, SlicerError> {
+        // Run inside an isolated staging cwd so BambuStudio cannot drop `result.json` into cwd.
+        let staging_dir = StagingDir::create(self.staging_root.as_deref())?;
         let version_argv = ArgvBuilder::new(BatchAction::Version).build()?;
-        let capture = match self.run_command(&version_argv, self.probe_timeout, None) {
+        let capture = match self.run_command(
+            &version_argv,
+            self.probe_timeout,
+            Some(staging_dir.path()),
+        ) {
             Ok(out) => out,
             Err(SlicerError::ProcessFailed { .. }) => {
                 let help_argv = ArgvBuilder::new(BatchAction::Help).build()?;
-                self.run_command(&help_argv, self.probe_timeout, None)?
+                self.run_command(&help_argv, self.probe_timeout, Some(staging_dir.path()))?
             }
             Err(other) => return Err(other),
         };
@@ -678,17 +718,29 @@ impl SlicerBackend for CliSlicerBackend {
         if let Some(ref data_dir) = request.data_dir {
             validate_existing_non_symlink_dir(data_dir, "data_dir", false)?;
         }
-        validate_output_destination(&request.output_path)?;
+        let canonical_output = validate_output_destination(&request.output_path)?;
 
         let staging_base = request
             .staging_root
             .as_deref()
             .or(self.staging_root.as_deref());
         let staging_dir = StagingDir::create(staging_base)?;
-        let (settings_files, filament_files) = flatten_presets_for_bundle(
-            &self.binary.path,
+        let checked_presets = check_presets(
             &request.settings_files,
             &request.filament_files,
+            Some(staging_dir.path()),
+        )
+        .map_err(|err| match err {
+            PlateError::Slicer(slicer_err) => slicer_err,
+            other => SlicerError::InvalidArgument {
+                field: "presets",
+                reason: other.to_string(),
+            },
+        })?;
+        let (settings_files, filament_files) = flatten_presets_for_bundle(
+            &self.binary.path,
+            &checked_presets.settings_files,
+            &checked_presets.filament_files,
             staging_dir.path(),
         )?;
         let mut effective_request = request.clone();
@@ -696,8 +748,9 @@ impl SlicerBackend for CliSlicerBackend {
         effective_request.filament_files = filament_files;
 
         let export_filename = DEFAULT_EXPORT_FILENAME.to_owned();
-        let argv = ArgvBuilder::from_slice_request(
+        let argv = ArgvBuilder::from_slice_request_for_kind(
             &effective_request,
+            self.binary.kind,
             staging_dir.path().to_path_buf(),
             export_filename.clone(),
         )
@@ -727,15 +780,16 @@ impl SlicerBackend for CliSlicerBackend {
             &staged_output,
             &InspectOptions {
                 verify_md5: request.verify_md5,
+                require_sliced: true,
                 ..InspectOptions::default()
             },
         )?;
 
-        move_staged_output_atomically(&staged_output, &request.output_path)?;
+        move_staged_output_atomically(&staged_output, &canonical_output)?;
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(SliceOutput {
-            output_path: request.output_path.clone(),
+            output_path: canonical_output,
             manifest,
             duration_ms,
             slicer_kind: self.binary.kind,
@@ -1002,42 +1056,112 @@ fn normalized_parent(path: &Path) -> &Path {
     }
 }
 
-fn validate_output_destination(path: &Path) -> Result<(), SlicerError> {
-    validate_safe_arg_path(path, "output_path")?;
-    if path.file_name().is_none() {
+/// Canonicalizes the parent directory of an output file path (handling macOS `/tmp` ->
+/// `/private/tmp` and `/var` -> `/private/var` symlinks) and validates the destination does not
+/// already exist.
+pub fn canonicalize_output_path(path: &Path) -> Result<PathBuf, SlicerError> {
+    validate_output_destination(path)
+}
+
+/// Generates a unique, canonical `<stem>-<pid>-<nanos>-<seq>.gcode.3mf` output path inside `dir`
+/// so consecutive slices never collide with `output_path already exists`.
+pub fn unique_slice_output_path(dir: &Path, stem: &str) -> Result<PathBuf, SlicerError> {
+    validate_option_path(dir, "output_dir")?;
+    let canonical_dir = fs::canonicalize(dir).map_err(|err| SlicerError::InvalidPath {
+        path: dir.to_path_buf(),
+        reason: format!("output directory unavailable: {err}"),
+    })?;
+    let dir_meta = fs::metadata(&canonical_dir).map_err(|err| SlicerError::InvalidPath {
+        path: canonical_dir.clone(),
+        reason: format!("unable to stat output directory: {err}"),
+    })?;
+    if !dir_meta.is_dir() {
         return Err(SlicerError::InvalidPath {
-            path: path.to_path_buf(),
-            reason: "output_path must include a filename".to_owned(),
+            path: canonical_dir,
+            reason: "output_dir must be a directory".to_owned(),
         });
     }
-    match fs::symlink_metadata(path) {
+
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '_');
+    let safe_stem = if trimmed.is_empty() {
+        "sliced"
+    } else {
+        trimmed
+    };
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    for _ in 0..MAX_STAGING_ATTEMPTS {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::SeqCst);
+        let candidate = canonical_dir.join(format!("{safe_stem}-{pid}-{nanos}-{seq}.gcode.3mf"));
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => return Err(SlicerError::Io(err)),
+        }
+    }
+
+    Err(SlicerError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted attempts to generate unique slice output filename",
+    )))
+}
+
+fn validate_output_destination(path: &Path) -> Result<PathBuf, SlicerError> {
+    validate_safe_arg_path(path, "output_path")?;
+    let file_name = path.file_name().ok_or_else(|| SlicerError::InvalidPath {
+        path: path.to_path_buf(),
+        reason: "output_path must include a filename".to_owned(),
+    })?;
+
+    let parent = normalized_parent(path);
+    let canonical_parent = fs::canonicalize(parent).map_err(|err| SlicerError::InvalidPath {
+        path: parent.to_path_buf(),
+        reason: format!("output parent directory unavailable: {err}"),
+    })?;
+    let parent_meta = fs::metadata(&canonical_parent).map_err(|err| SlicerError::InvalidPath {
+        path: canonical_parent.clone(),
+        reason: format!("unable to stat output parent directory: {err}"),
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(SlicerError::InvalidPath {
+            path: canonical_parent,
+            reason: "output parent directory must be a directory".to_owned(),
+        });
+    }
+
+    let canonical_output = canonical_parent.join(file_name);
+    match fs::symlink_metadata(&canonical_output) {
         Ok(_) => {
             return Err(SlicerError::InvalidPath {
-                path: path.to_path_buf(),
+                path: canonical_output,
                 reason: "output_path already exists; slices never overwrite".to_owned(),
             });
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(SlicerError::InvalidPath {
-                path: path.to_path_buf(),
+                path: canonical_output,
                 reason: format!("unable to inspect output_path: {err}"),
             });
         }
     }
-
-    let parent = normalized_parent(path);
-    let parent_meta = fs::symlink_metadata(parent).map_err(|err| SlicerError::InvalidPath {
-        path: parent.to_path_buf(),
-        reason: format!("output parent directory unavailable: {err}"),
-    })?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(SlicerError::InvalidPath {
-            path: parent.to_path_buf(),
-            reason: "output parent directory must be a non-symlink directory".to_owned(),
-        });
-    }
-    Ok(())
+    Ok(canonical_output)
 }
 
 pub(crate) struct StagingDir {

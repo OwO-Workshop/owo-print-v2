@@ -199,22 +199,33 @@ pub fn discover_slicer_with(
     }
 
     let mut candidates: Vec<(SlicerKind, PathBuf)> = Vec::with_capacity(4);
-    let push_root = |root: &Path, list: &mut Vec<(SlicerKind, PathBuf)>| match kind {
-        SlicerKind::Auto => {
-            list.push((SlicerKind::OrcaSlicer, root.join(ORCA_BUNDLE_REL_PATH)));
-            list.push((SlicerKind::BambuStudio, root.join(BAMBU_BUNDLE_REL_PATH)));
-        }
-        SlicerKind::OrcaSlicer => {
-            list.push((SlicerKind::OrcaSlicer, root.join(ORCA_BUNDLE_REL_PATH)));
-        }
-        SlicerKind::BambuStudio => {
-            list.push((SlicerKind::BambuStudio, root.join(BAMBU_BUNDLE_REL_PATH)));
+    let push_kind = |candidate_kind: SlicerKind,
+                     rel_path: &str,
+                     list: &mut Vec<(SlicerKind, PathBuf)>| {
+        list.push((candidate_kind, system_apps_dir.join(rel_path)));
+        if let Some(user_root) = user_apps_dir {
+            list.push((candidate_kind, user_root.join(rel_path)));
         }
     };
 
-    push_root(system_apps_dir, &mut candidates);
-    if let Some(user_root) = user_apps_dir {
-        push_root(user_root, &mut candidates);
+    match kind {
+        // Both Auto and OrcaSlicer prefer OrcaSlicer across system/user apps and
+        // fall back cleanly to BambuStudio when OrcaSlicer is absent.
+        SlicerKind::Auto | SlicerKind::OrcaSlicer => {
+            push_kind(SlicerKind::OrcaSlicer, ORCA_BUNDLE_REL_PATH, &mut candidates);
+            push_kind(
+                SlicerKind::BambuStudio,
+                BAMBU_BUNDLE_REL_PATH,
+                &mut candidates,
+            );
+        }
+        SlicerKind::BambuStudio => {
+            push_kind(
+                SlicerKind::BambuStudio,
+                BAMBU_BUNDLE_REL_PATH,
+                &mut candidates,
+            );
+        }
     }
 
     let mut searched = Vec::with_capacity(candidates.len());

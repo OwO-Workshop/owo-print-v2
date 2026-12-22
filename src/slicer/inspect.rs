@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use zip::ZipArchive;
 
+use crate::core::error::PrintError;
+use crate::core::safety::TempCaps;
 use crate::slicer::discovery::has_control_or_nul;
 use crate::slicer::error::InspectError;
 
@@ -31,10 +33,39 @@ pub const MAX_XML_DEPTH: usize = 64;
 pub const MAX_PNG_DIMENSION: u32 = 16_384;
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 pub const SENTINEL_UNUSED_FILAMENT_ID: u32 = 255;
+pub const MAX_FORBIDDEN_GCODE_HITS: usize = 64;
+
+/// Dangerous `(letter, major)` G-code commands that should never appear in a sliced `.gcode.3mf`
+/// plate (laser/spindle activation, raw pin writes, PID/thermal tuning, factory reset, firmware
+/// update, thermal-runaway halt clearing, and probe/home offset overrides).
+///
+/// Stock Bambu Lab H2C start/end motion and status commands (`M201`, `M203`, `M211`, `M500`,
+/// `M1002`) are intentionally excluded so genuine H2C sliced plates pass cleanly.
+pub const SLICE_GCODE_FORBIDDEN_COMMANDS: &[(char, u32)] = &[
+    ('M', 3),
+    ('M', 4),
+    ('M', 42),
+    ('M', 92),
+    ('M', 121),
+    ('M', 206),
+    ('M', 290),
+    ('M', 301),
+    ('M', 302),
+    ('M', 303),
+    ('M', 304),
+    ('M', 306),
+    ('M', 428),
+    ('M', 502),
+    ('M', 851),
+    ('M', 906),
+    ('M', 997),
+    ('M', 999),
+];
 
 const UNIX_FILE_TYPE_MASK: u32 = 0o170_000;
 const UNIX_SYMLINK_MODE: u32 = 0o120_000;
 const GCODE_STREAM_CHUNK_BYTES: usize = 32 * 1024;
+const MAX_GCODE_SCAN_LINE_BYTES: usize = 4 * 1024;
 const MIN_PNG_IHDR_TOTAL_BYTES: usize = 33;
 const PNG_IHDR_PAYLOAD_LEN: u32 = 13;
 const MD5_HEX_LEN: usize = 32;
@@ -73,6 +104,7 @@ pub struct InspectOptions {
     pub limits: InspectLimits,
     pub verify_md5: bool,
     pub extract_thumbnails: bool,
+    pub require_sliced: bool,
 }
 
 impl Default for InspectOptions {
@@ -81,8 +113,74 @@ impl Default for InspectOptions {
             limits: InspectLimits::default(),
             verify_md5: true,
             extract_thumbnails: true,
+            require_sliced: false,
         }
     }
+}
+
+/// A forbidden G-code command detected during plate G-code safety inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForbiddenGcodeHit {
+    pub line_number: usize,
+    pub command: String,
+    pub letter: char,
+    pub major: u32,
+}
+
+/// Pre-upload safety report extracted by streaming a sliced plate's G-code.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlateGcodeSafetyReport {
+    pub plate_index: u32,
+    pub lines_scanned: usize,
+    pub peak_nozzle_temp_c: Option<f64>,
+    pub peak_bed_temp_c: Option<f64>,
+    pub peak_chamber_temp_c: Option<f64>,
+    pub forbidden_commands: Vec<ForbiddenGcodeHit>,
+}
+
+impl PlateGcodeSafetyReport {
+    /// Verifies that peak G-code temperatures are within `caps` and no forbidden commands appear.
+    pub fn validate_against(&self, caps: &TempCaps) -> Result<(), PrintError> {
+        if let Some(hit) = self.forbidden_commands.first() {
+            return Err(PrintError::SafetyRejected(format!(
+                "plate {} G-code contains forbidden command {} at line {} ({} total hit(s))",
+                self.plate_index,
+                hit.command,
+                hit.line_number,
+                self.forbidden_commands.len()
+            )));
+        }
+        check_peak_temp(
+            self.plate_index,
+            "nozzle",
+            self.peak_nozzle_temp_c,
+            caps.nozzle_c,
+        )?;
+        check_peak_temp(self.plate_index, "bed", self.peak_bed_temp_c, caps.bed_c)?;
+        check_peak_temp(
+            self.plate_index,
+            "chamber",
+            self.peak_chamber_temp_c,
+            caps.chamber_c,
+        )?;
+        Ok(())
+    }
+}
+
+fn check_peak_temp(
+    plate_index: u32,
+    heater: &str,
+    peak: Option<f64>,
+    cap_c: u16,
+) -> Result<(), PrintError> {
+    if let Some(temp) = peak
+        && (!temp.is_finite() || temp < 0.0 || temp > f64::from(cap_c))
+    {
+        return Err(PrintError::SafetyRejected(format!(
+            "plate {plate_index} peak {heater} temperature {temp} C exceeds 0..={cap_c} C limit"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -179,6 +277,11 @@ pub fn inspect_3mf_with_options(
     path: &Path,
     options: &InspectOptions,
 ) -> Result<SlicedArchiveManifest, InspectError> {
+    let (file, archive_size) = open_validated_archive(path, &options.limits)?;
+    inspect_3mf_reader(file, archive_size, options)
+}
+
+fn open_validated_archive(path: &Path, limits: &InspectLimits) -> Result<(File, u64), InspectError> {
     if path.as_os_str().is_empty()
         || has_control_or_nul(path.as_os_str())
         || path.components().any(|c| matches!(c, Component::ParentDir))
@@ -200,10 +303,10 @@ pub fn inspect_3mf_with_options(
             detail: "archive path is not a regular file".to_owned(),
         });
     }
-    if sym_meta.len() > options.limits.max_archive_file_bytes {
+    if sym_meta.len() > limits.max_archive_file_bytes {
         return Err(InspectError::ArchiveTooLarge {
             actual_bytes: sym_meta.len(),
-            max_bytes: options.limits.max_archive_file_bytes,
+            max_bytes: limits.max_archive_file_bytes,
         });
     }
 
@@ -216,23 +319,14 @@ pub fn inspect_3mf_with_options(
         });
     }
 
-    inspect_3mf_reader(file, file_meta.len(), options)
+    Ok((file, file_meta.len()))
 }
 
-pub fn inspect_3mf_reader<R: Read + Seek>(
-    reader: R,
+fn index_validated_zip_entries<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     archive_size_bytes: u64,
-    options: &InspectOptions,
-) -> Result<SlicedArchiveManifest, InspectError> {
-    let limits = &options.limits;
-    if archive_size_bytes > limits.max_archive_file_bytes {
-        return Err(InspectError::ArchiveTooLarge {
-            actual_bytes: archive_size_bytes,
-            max_bytes: limits.max_archive_file_bytes,
-        });
-    }
-
-    let mut archive = ZipArchive::new(reader)?;
+    limits: &InspectLimits,
+) -> Result<HashMap<String, usize>, InspectError> {
     if archive.len() > limits.max_zip_entry_count {
         return Err(InspectError::TooManyEntries {
             count: archive.len(),
@@ -281,6 +375,24 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
 
         entry_indices.insert(name, i);
     }
+    Ok(entry_indices)
+}
+
+pub fn inspect_3mf_reader<R: Read + Seek>(
+    reader: R,
+    archive_size_bytes: u64,
+    options: &InspectOptions,
+) -> Result<SlicedArchiveManifest, InspectError> {
+    let limits = &options.limits;
+    if archive_size_bytes > limits.max_archive_file_bytes {
+        return Err(InspectError::ArchiveTooLarge {
+            actual_bytes: archive_size_bytes,
+            max_bytes: limits.max_archive_file_bytes,
+        });
+    }
+
+    let mut archive = ZipArchive::new(reader)?;
+    let entry_indices = index_validated_zip_entries(&mut archive, archive_size_bytes, limits)?;
 
     let mut manifest = SlicedArchiveManifest::default();
     let mut cumulative_bytes: u64 = 0;
@@ -357,6 +469,12 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
                 &mut cumulative_bytes,
                 &mut cumulative_streamed_bytes,
             )?;
+            if options.require_sliced && header_info.bytes_seen == 0 {
+                return Err(InspectError::MalformedMetadata {
+                    entry: gcode_entry_name,
+                    detail: "plate G-code entry is empty".to_owned(),
+                });
+            }
             plate.layer_count = header_info.layer_count;
             plate.gcode_nozzle_temp_c = header_info.nozzle_temp_c;
             plate.gcode_bed_temp_c = header_info.bed_temp_c;
@@ -366,6 +484,11 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
             if expected_md5.is_some() {
                 plate.gcode_md5_verified = true;
             }
+        } else if options.require_sliced {
+            return Err(InspectError::MalformedMetadata {
+                entry: gcode_entry_name,
+                detail: "sliced plate is missing Metadata/plate_<N>.gcode".to_owned(),
+            });
         } else if options.verify_md5 && plate.gcode_md5.is_some() {
             return Err(InspectError::MalformedMetadata {
                 entry: gcode_entry_name,
@@ -405,12 +528,238 @@ pub fn inspect_3mf_reader<R: Read + Seek>(
         }
     }
 
+    if options.require_sliced && manifest.plates.is_empty() {
+        return Err(InspectError::MalformedMetadata {
+            entry: "Metadata/slice_info.config".to_owned(),
+            detail: "archive contains no sliced plates (unsliced .3mf rejected)".to_owned(),
+        });
+    }
+
     manifest.total_prediction_secs = manifest.plates.iter().fold(0u64, |acc, p| {
         acc.saturating_add(p.prediction_secs.unwrap_or(0))
     });
     manifest.total_weight_grams = manifest.plates.iter().filter_map(|p| p.weight_grams).sum();
 
     Ok(manifest)
+}
+
+/// Streams `Metadata/plate_<plate_index>.gcode` from a `.gcode.3mf` file and extracts peak heater
+/// temperatures (`M104`/`M109`, `M140`/`M190`, `M141`/`M191`) plus any forbidden commands.
+pub fn inspect_plate_gcode_safety(
+    path: &Path,
+    plate_index: u32,
+    forbidden: &[(char, u32)],
+) -> Result<PlateGcodeSafetyReport, InspectError> {
+    let limits = InspectLimits::default();
+    let (file, archive_size) = open_validated_archive(path, &limits)?;
+    inspect_plate_gcode_safety_reader(file, archive_size, plate_index, forbidden, &limits)
+}
+
+/// Streaming reader variant of [`inspect_plate_gcode_safety`] with bounded memory and ZIP-bomb
+/// ratio checks.
+pub fn inspect_plate_gcode_safety_reader<R: Read + Seek>(
+    reader: R,
+    archive_size_bytes: u64,
+    plate_index: u32,
+    forbidden: &[(char, u32)],
+    limits: &InspectLimits,
+) -> Result<PlateGcodeSafetyReport, InspectError> {
+    if plate_index == 0 {
+        return Err(InspectError::MalformedMetadata {
+            entry: "Metadata/plate_0.gcode".to_owned(),
+            detail: "plate_index must be >= 1".to_owned(),
+        });
+    }
+    if archive_size_bytes > limits.max_archive_file_bytes {
+        return Err(InspectError::ArchiveTooLarge {
+            actual_bytes: archive_size_bytes,
+            max_bytes: limits.max_archive_file_bytes,
+        });
+    }
+
+    let mut archive = ZipArchive::new(reader)?;
+    let entry_indices = index_validated_zip_entries(&mut archive, archive_size_bytes, limits)?;
+    let target_name = format!("Metadata/plate_{plate_index}.gcode");
+    let gcode_idx = entry_indices
+        .get(&target_name)
+        .copied()
+        .ok_or_else(|| InspectError::MalformedMetadata {
+            entry: target_name.clone(),
+            detail: "plate G-code entry not found in archive".to_owned(),
+        })?;
+
+    let mut entry = archive.by_index(gcode_idx)?;
+    let compressed_size = entry.compressed_size();
+    let mut report = PlateGcodeSafetyReport {
+        plate_index,
+        ..PlateGcodeSafetyReport::default()
+    };
+    let mut chunk = [0u8; GCODE_STREAM_CHUNK_BYTES];
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut streamed: u64 = 0;
+
+    loop {
+        let read_n = entry.read(&mut chunk)?;
+        if read_n == 0 {
+            break;
+        }
+        streamed = streamed
+            .checked_add(read_n as u64)
+            .ok_or_else(|| InspectError::ZipBombExceeded {
+                entry: target_name.clone(),
+                detail: "G-code safety stream byte counter overflow".to_owned(),
+            })?;
+        if streamed > limits.max_archive_file_bytes {
+            return Err(InspectError::ZipBombExceeded {
+                entry: target_name.clone(),
+                detail: format!(
+                    "G-code stream exceeded maximum allowed size of {} bytes",
+                    limits.max_archive_file_bytes
+                ),
+            });
+        }
+        check_compression_ratio(
+            &target_name,
+            streamed,
+            compressed_size,
+            limits.max_compression_ratio,
+        )?;
+
+        for &byte in &chunk[..read_n] {
+            if byte == b'\n' {
+                scan_gcode_line_bytes(&line_buf, forbidden, &mut report);
+                line_buf.clear();
+            } else if line_buf.len() < MAX_GCODE_SCAN_LINE_BYTES {
+                line_buf.push(byte);
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        scan_gcode_line_bytes(&line_buf, forbidden, &mut report);
+    }
+    if streamed == 0 {
+        return Err(InspectError::MalformedMetadata {
+            entry: target_name,
+            detail: "plate G-code entry is empty".to_owned(),
+        });
+    }
+
+    Ok(report)
+}
+
+/// Scans an in-memory G-code payload for peak heater temperatures and forbidden commands.
+#[must_use]
+pub fn scan_gcode_safety(
+    plate_index: u32,
+    gcode: &str,
+    forbidden: &[(char, u32)],
+) -> PlateGcodeSafetyReport {
+    let mut report = PlateGcodeSafetyReport {
+        plate_index,
+        ..PlateGcodeSafetyReport::default()
+    };
+    for line in gcode.lines() {
+        scan_gcode_line_str(line, forbidden, &mut report);
+    }
+    report
+}
+
+fn scan_gcode_line_bytes(
+    line_bytes: &[u8],
+    forbidden: &[(char, u32)],
+    report: &mut PlateGcodeSafetyReport,
+) {
+    let line = String::from_utf8_lossy(line_bytes);
+    scan_gcode_line_str(&line, forbidden, report);
+}
+
+#[derive(Clone, Copy)]
+enum HeaterKind {
+    Nozzle,
+    Bed,
+    Chamber,
+}
+
+fn scan_gcode_line_str(
+    raw_line: &str,
+    forbidden: &[(char, u32)],
+    report: &mut PlateGcodeSafetyReport,
+) {
+    report.lines_scanned = report.lines_scanned.saturating_add(1);
+    let no_semi = raw_line.split(';').next().unwrap_or("");
+    let no_checksum = no_semi.split('*').next().unwrap_or("");
+    let cleaned = strip_paren_comments(no_checksum);
+
+    let mut active_heater: Option<HeaterKind> = None;
+    for tok in cleaned.split_ascii_whitespace() {
+        if let Some((letter, major)) = parse_gcode_command_head(tok) {
+            if forbidden.contains(&(letter, major))
+                && report.forbidden_commands.len() < MAX_FORBIDDEN_GCODE_HITS
+            {
+                report.forbidden_commands.push(ForbiddenGcodeHit {
+                    line_number: report.lines_scanned,
+                    command: tok.to_ascii_uppercase(),
+                    letter,
+                    major,
+                });
+            }
+            active_heater = match (letter, major) {
+                ('M', 104 | 109) => Some(HeaterKind::Nozzle),
+                ('M', 140 | 190) => Some(HeaterKind::Bed),
+                ('M', 141 | 191) => Some(HeaterKind::Chamber),
+                _ => None,
+            };
+            continue;
+        }
+
+        if let Some(heater) = active_heater {
+            let mut chars = tok.chars();
+            if let Some(p_letter) = chars.next()
+                && matches!(p_letter, 'S' | 's' | 'R' | 'r')
+                && let Ok(temp) = chars.as_str().parse::<f64>()
+                && temp.is_finite()
+            {
+                let slot = match heater {
+                    HeaterKind::Nozzle => &mut report.peak_nozzle_temp_c,
+                    HeaterKind::Bed => &mut report.peak_bed_temp_c,
+                    HeaterKind::Chamber => &mut report.peak_chamber_temp_c,
+                };
+                *slot = Some(slot.map_or(temp, |cur| cur.max(temp)));
+            }
+        }
+    }
+}
+
+fn strip_paren_comments(input: &str) -> String {
+    if !input.contains('(') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut depth: u32 = 0;
+    for ch in input.chars() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_gcode_command_head(token: &str) -> Option<(char, u32)> {
+    let mut chars = token.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    if !matches!(letter, 'G' | 'M' | 'T') {
+        return None;
+    }
+    let rest = chars.as_str();
+    let major_str = rest.split_once('.').map_or(rest, |(m, _)| m);
+    if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major = major_str.parse::<u32>().ok()?;
+    Some((letter, major))
 }
 
 fn validate_zip_entry_name(name: &str) -> Result<(), InspectError> {
@@ -532,6 +881,7 @@ fn read_bounded_entry<R: Read + Seek>(
 
 #[derive(Debug, Default)]
 struct GcodeHeaderInfo {
+    bytes_seen: u64,
     layer_count: Option<u32>,
     nozzle_temp_c: Option<f64>,
     bed_temp_c: Option<f64>,
@@ -562,6 +912,7 @@ fn inspect_gcode_entry<R: Read + Seek>(
 
     let mut header_bytes = Vec::with_capacity(header_cap.min(GCODE_STREAM_CHUNK_BYTES));
     let mut header_truncated = false;
+    let bytes_seen: u64;
 
     if let Some(expected) = expected_md5 {
         let mut hasher = Md5::new();
@@ -624,6 +975,7 @@ fn inspect_gcode_entry<R: Read + Seek>(
                 actual: actual_hex,
             });
         }
+        bytes_seen = entry_streamed;
     } else {
         let take_cap =
             (header_cap as u64)
@@ -646,6 +998,7 @@ fn inspect_gcode_entry<R: Read + Seek>(
             compressed_size,
             limits.max_compression_ratio,
         )?;
+        bytes_seen = header_bytes.len() as u64;
     }
 
     *cumulative_bytes = cumulative_bytes
@@ -673,7 +1026,9 @@ fn inspect_gcode_entry<R: Read + Seek>(
         &header_bytes[..]
     };
 
-    Ok(parse_gcode_header(&String::from_utf8_lossy(header_slice)))
+    let mut info = parse_gcode_header(&String::from_utf8_lossy(header_slice));
+    info.bytes_seen = bytes_seen;
+    Ok(info)
 }
 
 fn format_md5_hex(digest: &[u8]) -> String {
