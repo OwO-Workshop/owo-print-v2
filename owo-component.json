@@ -12,7 +12,9 @@
       "--socket",
       "${OWO_HOME}/global/run/owod.sock"
     ],
-    "keep_alive": true,
+    "keep_alive": {
+      "SuccessfulExit": false
+    },
     "run_at_load": true
   },
   "doctor": {
@@ -36,8 +38,14 @@
       {
         "id": "print-models-dir-mode",
         "kind": "mode_check",
-        "target_rel": "products/print/models",
+        "target_rel": "models",
         "fix_hint": "Ensure ~/.owo/products/print/models exists with mode 0700."
+      },
+      {
+        "id": "print-doctor-command",
+        "kind": "command",
+        "target_rel": "libexec/owo-printd",
+        "fix_hint": "Run libexec/owo-printd --doctor to verify local socket path and model library initialization."
       }
     ]
   },

@@ -72,6 +72,8 @@ pub struct EventSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceSpec {
     pub surface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub title: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -136,7 +138,7 @@ pub fn print_ability_manifest() -> AbilityManifest {
             "print.list_printers",
             "List configured LAN 3D printers and their connection status.",
             empty_object_schema(),
-            "read",
+            "read_only",
             false,
         ),
         cmd(
@@ -146,7 +148,7 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 json!({ "printer_id": { "type": "string" } }),
                 &[],
             ),
-            "read",
+            "read_only",
             false,
         ),
         cmd(
@@ -156,7 +158,7 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 json!({ "printer_id": { "type": "string" } }),
                 &[],
             ),
-            "read",
+            "read_only",
             false,
         ),
         cmd(
@@ -166,14 +168,14 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 json!({ "query": { "type": "string" } }),
                 &[],
             ),
-            "read",
+            "read_only",
             false,
         ),
         cmd(
             "print.list_profiles",
             "List available local slicer machine, process, and filament preset profiles.",
             empty_object_schema(),
-            "read",
+            "read_only",
             false,
         ),
         cmd(
@@ -206,7 +208,7 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 }),
                 &["file"],
             ),
-            "write",
+            "physical",
             true,
         ),
         cmd(
@@ -236,7 +238,7 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 json!({ "printer_id": { "type": "string" } }),
                 &[],
             ),
-            "write",
+            "physical",
             true,
         ),
         cmd(
@@ -252,7 +254,7 @@ pub fn print_ability_manifest() -> AbilityManifest {
                 }),
                 &[],
             ),
-            "write",
+            "physical",
             false,
         ),
         cmd(
@@ -290,7 +292,8 @@ pub fn print_ability_manifest() -> AbilityManifest {
             description: "Live read-only printer telemetry and AMS state snapshot.".to_owned(),
         }],
         surfaces: vec![SurfaceSpec {
-            surface: "print.view".to_owned(),
+            surface: "print".to_owned(),
+            path: Some("view".to_owned()),
             title: "Print".to_owned(),
             description: "Read-only printer camera viewport and telemetry strip.".to_owned(),
             route_params: vec!["device_id".to_owned()],
@@ -402,19 +405,23 @@ fn normalize_hex_color(raw: &str) -> String {
 pub enum ServiceError {
     #[error("invalid_params: {0}")]
     InvalidParams(String),
-    #[error("not_found: {0}")]
+    #[error("method_not_found: {0}")]
+    MethodNotFound(String),
+    #[error("unavailable: {0}")]
     NotFound(String),
     #[error("failed: {0}")]
     Failed(String),
 }
 
 impl ServiceError {
+    /// Returns the canonical `owo-ctl` `SCREAMING_SNAKE_CASE` `ErrorCode` wire string.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::InvalidParams(_) => "invalid_params",
-            Self::NotFound(_) => "not_found",
-            Self::Failed(_) => "internal_error",
+            Self::InvalidParams(_) => "INVALID_PARAMS",
+            Self::MethodNotFound(_) => "METHOD_NOT_FOUND",
+            Self::NotFound(_) => "UNAVAILABLE",
+            Self::Failed(_) => "INTERNAL_ERROR",
         }
     }
 }
@@ -476,6 +483,18 @@ impl PrintService {
         self.shm_camera = Some(writer);
     }
 
+    /// Returns a live telemetry watch receiver for the default (or first) registered printer.
+    #[must_use]
+    pub fn default_telemetry_receiver(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<PrinterTelemetry>>> {
+        self.default_printer_id
+            .as_deref()
+            .and_then(|id| self.printers.get(id))
+            .or_else(|| self.printers.values().next())
+            .map(|entry| entry.backend.telemetry_receiver())
+    }
+
     /// Returns the compact `print.status` payload for the default (or first) printer.
     #[must_use]
     pub fn current_status_payload(&self) -> Map<String, Value> {
@@ -527,7 +546,7 @@ impl PrintService {
             "set_temperatures" => self.call_set_temperatures(args).await,
             "set_speed" => self.call_set_speed(args).await,
             "control_aux" => self.call_control_aux(args).await,
-            other => Err(ServiceError::NotFound(format!(
+            other => Err(ServiceError::MethodNotFound(format!(
                 "unknown print action '{other}'"
             ))),
         }
@@ -990,6 +1009,73 @@ mod tests {
         assert_eq!(manifest.commands.len(), 13);
         let names: Vec<&str> = manifest.commands.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, PRINT_TOOL_NAMES);
+    }
+
+    #[test]
+    fn ability_manifest_matches_owod_v2_contracts() -> Result<(), serde_json::Error> {
+        let manifest = print_ability_manifest();
+
+        assert_eq!(manifest.surfaces.len(), 1);
+        let surf = &manifest.surfaces[0];
+        assert_eq!(surf.surface, "print");
+        assert_eq!(surf.path.as_deref(), Some("view"));
+        // Verify surface ID satisfies owod `^[a-z0-9][a-z0-9_-]{0,31}$`.
+        assert!(
+            !surf.surface.is_empty()
+                && surf.surface.len() <= 32
+                && surf
+                    .surface
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        );
+
+        for cmd in &manifest.commands {
+            assert!(
+                matches!(
+                    cmd.risk_tier.as_str(),
+                    "read_only" | "write" | "privileged" | "physical"
+                ),
+                "unexpected risk_tier '{}' on {}",
+                cmd.risk_tier,
+                cmd.name
+            );
+            if matches!(
+                cmd.name.as_str(),
+                "print.list_printers"
+                    | "print.get_status"
+                    | "print.get_camera_frame"
+                    | "print.list_models"
+                    | "print.list_profiles"
+            ) {
+                assert_eq!(cmd.risk_tier, "read_only");
+            }
+            if matches!(
+                cmd.name.as_str(),
+                "print.start_job" | "print.cancel_job" | "print.set_temperatures"
+            ) {
+                assert_eq!(cmd.risk_tier, "physical");
+            }
+        }
+
+        let json_val = serde_json::to_value(&manifest)?;
+        assert_eq!(json_val["surfaces"][0]["surface"], json!("print"));
+        assert_eq!(json_val["surfaces"][0]["path"], json!("view"));
+        Ok(())
+    }
+
+    #[test]
+    fn service_error_codes_are_canonical_screaming_snake_case() {
+        let cases = [
+            (ServiceError::InvalidParams("bad".to_owned()), "INVALID_PARAMS"),
+            (ServiceError::MethodNotFound("nope".to_owned()), "METHOD_NOT_FOUND"),
+            (ServiceError::NotFound("missing".to_owned()), "UNAVAILABLE"),
+            (ServiceError::Failed("boom".to_owned()), "INTERNAL_ERROR"),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.code(), expected);
+            assert_ne!(err.code(), "NOT_FOUND");
+            assert!(err.code().bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
+        }
     }
 
     #[test]
