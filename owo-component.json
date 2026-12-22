@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "service_id": "print",
+  "version": "2.0.0",
+  "name": "OwO Print",
+  "description": "LAN-only Bambu Lab H2C 3D printer daemon, headless slicer, local model library, and live camera SHM bridge over owod.",
+  "transport": "owod",
+  "launch": {
+    "bin_rel": "libexec/owo-printd",
+    "label": "dev.owo.printd",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": true,
+    "run_at_load": true
+  },
+  "doctor": {
+    "bin_rel": "libexec/owo-printd",
+    "args": [
+      "--doctor"
+    ],
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "owod-socket-dial",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or owo doctor --fix so ~/.owo/global/run/owod.sock is listening."
+      },
+      {
+        "id": "print-binary-present",
+        "kind": "path_exists",
+        "target_rel": "libexec/owo-printd",
+        "fix_hint": "Reinstall owo-printd so libexec/owo-printd exists inside the product prefix."
+      },
+      {
+        "id": "print-models-dir-mode",
+        "kind": "mode_check",
+        "target_rel": "products/print/models",
+        "fix_hint": "Ensure ~/.owo/products/print/models exists with mode 0700."
+      }
+    ]
+  },
+  "host_id": "local"
+}
