@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use owo_printd::bambu::{
-    BambuLanBackend, PinnedLanCertVerifier, build_lan_tls_config, parse_sha256_hex,
+    BambuLanBackend, MqttSessionError, PinnedLanCertVerifier, build_lan_tls_config,
+    parse_sha256_hex,
 };
 #[cfg(target_os = "macos")]
 use owo_printd::core::MacOsKeychainStore;
@@ -56,6 +57,7 @@ const TOFU_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PRINTER_CONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const PRINTER_CONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const PRINTER_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_STDIN_ACCESS_CODE_LINE_BYTES: u64 = 256;
 
 const STARTER_H2C_PRESET_REL_PATHS: [&str; 3] = [
     "machine/owo-h2c-0.4.json",
@@ -104,9 +106,7 @@ fn default_credential_store() -> Arc<dyn CredentialStore> {
 }
 
 fn resolve_effective_socket(cli_socket: Option<&Path>) -> PathBuf {
-    let expanded_cli = cli_socket.map(expand_owo_home);
-    let resolved = resolve_socket_path(expanded_cli.as_deref());
-    expand_owo_home(&resolved)
+    expand_owo_home(&resolve_socket_path(cli_socket))
 }
 
 fn resolve_effective_config(cli_config: Option<&Path>) -> Result<PathBuf, String> {
@@ -165,46 +165,48 @@ fn check_owod_socket(socket_path: &Path) -> DoctorCheck {
     }
 }
 
-fn check_models_dir(models_dir: Option<&Path>) -> DoctorCheck {
-    let Some(root) = models_dir else {
-        return DoctorCheck {
-            id: "models_dir",
-            status: DoctorStatus::Fail,
-            detail: "cannot resolve models directory: neither OWO_HOME nor HOME is set".to_owned(),
-        };
+fn validate_doctor_dir<'a>(
+    label: &str,
+    dir: Option<&'a Path>,
+    require_0700: bool,
+) -> Result<&'a Path, String> {
+    let Some(root) = dir else {
+        return Err(format!(
+            "cannot resolve {label}: neither OWO_HOME nor HOME is set"
+        ));
     };
-    let meta = match fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(err) => {
+    let meta = fs::symlink_metadata(root)
+        .map_err(|err| format!("{label} {} unavailable: {err}", root.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "{label} {} must be a regular non-symlink directory",
+            root.display()
+        ));
+    }
+    if require_0700 {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!(
+                "{label} {} has mode {:04o}; expected 0700",
+                root.display(),
+                mode
+            ));
+        }
+    }
+    Ok(root)
+}
+
+fn check_models_dir(models_dir: Option<&Path>) -> DoctorCheck {
+    let root = match validate_doctor_dir("models dir", models_dir, true) {
+        Ok(r) => r,
+        Err(detail) => {
             return DoctorCheck {
                 id: "models_dir",
                 status: DoctorStatus::Fail,
-                detail: format!("models dir {} unavailable: {err}", root.display()),
+                detail,
             };
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return DoctorCheck {
-            id: "models_dir",
-            status: DoctorStatus::Fail,
-            detail: format!(
-                "models dir {} must be a regular non-symlink directory",
-                root.display()
-            ),
-        };
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode != 0o700 {
-        return DoctorCheck {
-            id: "models_dir",
-            status: DoctorStatus::Fail,
-            detail: format!(
-                "models dir {} has mode {:04o}; expected 0700",
-                root.display(),
-                mode
-            ),
-        };
-    }
     let benchy = root.join(STARTER_BENCHY_FILENAME);
     match fs::symlink_metadata(&benchy) {
         Ok(bm) if !bm.file_type().is_symlink() && bm.is_file() => DoctorCheck {
@@ -229,53 +231,83 @@ fn check_models_dir(models_dir: Option<&Path>) -> DoctorCheck {
     }
 }
 
+fn collect_preset_json_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() && depth == 0 {
+            collect_preset_json_files(&path, 1, out)?;
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn check_h2c_presets(
     custom_profiles_dir: Option<&Path>,
     default_profiles_dir: Option<&Path>,
 ) -> DoctorCheck {
     let is_custom = custom_profiles_dir.is_some();
-    let Some(root) = custom_profiles_dir.or(default_profiles_dir) else {
-        return DoctorCheck {
-            id: "h2c_presets",
-            status: DoctorStatus::Fail,
-            detail: "cannot resolve profiles directory: neither OWO_HOME nor HOME is set"
-                .to_owned(),
-        };
-    };
-    let meta = match fs::symlink_metadata(root) {
-        Ok(m) => m,
-        Err(err) => {
+    let root = match validate_doctor_dir(
+        "profiles dir",
+        custom_profiles_dir.or(default_profiles_dir),
+        !is_custom,
+    ) {
+        Ok(r) => r,
+        Err(detail) => {
             return DoctorCheck {
                 id: "h2c_presets",
                 status: DoctorStatus::Fail,
-                detail: format!("profiles dir {} unavailable: {err}", root.display()),
+                detail,
             };
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_custom {
+        let mut presets = Vec::new();
+        if let Err(err) = collect_preset_json_files(root, 0, &mut presets) {
+            return DoctorCheck {
+                id: "h2c_presets",
+                status: DoctorStatus::Fail,
+                detail: format!("failed to scan custom profiles dir {}: {err}", root.display()),
+            };
+        }
+        presets.sort();
+        if presets.is_empty() {
+            return DoctorCheck {
+                id: "h2c_presets",
+                status: DoctorStatus::Fail,
+                detail: format!("no .json presets found in custom profiles dir {}", root.display()),
+            };
+        }
+        for preset_path in &presets {
+            if let Err(err) = load_preset(preset_path) {
+                return DoctorCheck {
+                    id: "h2c_presets",
+                    status: DoctorStatus::Fail,
+                    detail: format!("preset {} invalid: {err}", preset_path.display()),
+                };
+            }
+        }
         return DoctorCheck {
             id: "h2c_presets",
-            status: DoctorStatus::Fail,
+            status: DoctorStatus::Pass,
             detail: format!(
-                "profiles dir {} must be a regular non-symlink directory",
+                "{} custom preset(s) validated in {}",
+                presets.len(),
                 root.display()
             ),
         };
     }
-    if !is_custom {
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o700 {
-            return DoctorCheck {
-                id: "h2c_presets",
-                status: DoctorStatus::Fail,
-                detail: format!(
-                    "profiles dir {} has mode {:04o}; expected 0700",
-                    root.display(),
-                    mode
-                ),
-            };
-        }
-    }
+
     for rel in STARTER_H2C_PRESET_REL_PATHS {
         let preset_path = root.join(rel);
         if let Err(err) = load_preset(&preset_path) {
@@ -289,10 +321,7 @@ fn check_h2c_presets(
     DoctorCheck {
         id: "h2c_presets",
         status: DoctorStatus::Pass,
-        detail: format!(
-            "3 starter H2C presets validated in {}",
-            root.display()
-        ),
+        detail: format!("3 starter H2C presets validated in {}", root.display()),
     }
 }
 
@@ -536,6 +565,11 @@ fn parse_onboard_args<I: IntoIterator<Item = String>>(args: I) -> Result<Onboard
     let mut config_path: Option<PathBuf> = None;
 
     let mut iter = args.into_iter();
+    let next_val = |iter: &mut <I as IntoIterator>::IntoIter, flag: &str| -> Result<String, String> {
+        iter.next()
+            .ok_or_else(|| format!("owo-printd onboard: {flag} requires a value"))
+    };
+
     while let Some(arg) = iter.next() {
         if arg == "--access-code" || arg.starts_with("--access-code=") {
             return Err(
@@ -544,57 +578,21 @@ fn parse_onboard_args<I: IntoIterator<Item = String>>(args: I) -> Result<Onboard
             );
         }
         match arg.as_str() {
-            "--id" => {
-                id = Some(
-                    iter.next()
-                        .ok_or_else(|| "owo-printd onboard: --id requires a value".to_owned())?,
-                );
-            }
-            "--ip" => {
-                ip = Some(
-                    iter.next()
-                        .ok_or_else(|| "owo-printd onboard: --ip requires a value".to_owned())?,
-                );
-            }
-            "--serial" => {
-                serial = Some(
-                    iter.next()
-                        .ok_or_else(|| "owo-printd onboard: --serial requires a value".to_owned())?,
-                );
-            }
-            "--model" => {
-                model = iter
-                    .next()
-                    .ok_or_else(|| "owo-printd onboard: --model requires a value".to_owned())?;
-            }
-            "--label" => {
-                label = Some(
-                    iter.next()
-                        .ok_or_else(|| "owo-printd onboard: --label requires a value".to_owned())?,
-                );
-            }
+            "--id" => id = Some(next_val(&mut iter, "--id")?),
+            "--ip" => ip = Some(next_val(&mut iter, "--ip")?),
+            "--serial" => serial = Some(next_val(&mut iter, "--serial")?),
+            "--model" => model = next_val(&mut iter, "--model")?,
+            "--label" => label = Some(next_val(&mut iter, "--label")?),
             "--keychain-account" => {
-                keychain_account = Some(iter.next().ok_or_else(|| {
-                    "owo-printd onboard: --keychain-account requires a value".to_owned()
-                })?);
+                keychain_account = Some(next_val(&mut iter, "--keychain-account")?);
             }
-            "--mqtt-port" => {
-                mqtt_port = parse_u16_arg("--mqtt-port", iter.next())?;
-            }
-            "--ftps-port" => {
-                ftps_port = parse_u16_arg("--ftps-port", iter.next())?;
-            }
-            "--camera-port" => {
-                camera_port = Some(parse_u16_arg("--camera-port", iter.next())?);
-            }
+            "--mqtt-port" => mqtt_port = parse_u16_arg("--mqtt-port", iter.next())?,
+            "--ftps-port" => ftps_port = parse_u16_arg("--ftps-port", iter.next())?,
+            "--camera-port" => camera_port = Some(parse_u16_arg("--camera-port", iter.next())?),
             "--tls-cert-sha256" => {
-                tls_cert_sha256 = Some(iter.next().ok_or_else(|| {
-                    "owo-printd onboard: --tls-cert-sha256 requires a 64-char hex value".to_owned()
-                })?);
+                tls_cert_sha256 = Some(next_val(&mut iter, "--tls-cert-sha256")?);
             }
-            "--probe-tls" => {
-                probe_tls = true;
-            }
+            "--probe-tls" => probe_tls = true,
             "--access-code-stdin" => {
                 if access_code_source.is_some() {
                     return Err(
@@ -611,9 +609,7 @@ fn parse_onboard_args<I: IntoIterator<Item = String>>(args: I) -> Result<Onboard
                             .to_owned(),
                     );
                 }
-                let var = iter.next().ok_or_else(|| {
-                    "owo-printd onboard: --access-code-env requires an env var name".to_owned()
-                })?;
+                let var = next_val(&mut iter, "--access-code-env")?;
                 if var.is_empty() {
                     return Err(
                         "owo-printd onboard: --access-code-env variable name must not be empty"
@@ -622,15 +618,8 @@ fn parse_onboard_args<I: IntoIterator<Item = String>>(args: I) -> Result<Onboard
                 }
                 access_code_source = Some(AccessCodeSource::EnvVar(var));
             }
-            "--default" => {
-                set_default = true;
-            }
-            "--config" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "owo-printd onboard: --config requires a path".to_owned())?;
-                config_path = Some(PathBuf::from(raw));
-            }
+            "--default" => set_default = true,
+            "--config" => config_path = Some(PathBuf::from(next_val(&mut iter, "--config")?)),
             other => {
                 return Err(format!("owo-printd onboard: unknown argument '{other}'"));
             }
@@ -666,9 +655,19 @@ fn parse_onboard_args<I: IntoIterator<Item = String>>(args: I) -> Result<Onboard
     })
 }
 
-fn read_access_code_from_reader<R: BufRead>(mut reader: R) -> Result<AccessCode, PrintError> {
+fn read_access_code_from_reader<R: BufRead>(reader: R) -> Result<AccessCode, PrintError> {
     let mut line = String::new();
-    let _ = reader.read_line(&mut line)?;
+    let mut capped = reader.take(MAX_STDIN_ACCESS_CODE_LINE_BYTES.saturating_add(1));
+    if let Err(err) = capped.read_line(&mut line) {
+        line.zeroize();
+        return Err(PrintError::Io(err));
+    }
+    if u64::try_from(line.len()).is_ok_and(|n| n > MAX_STDIN_ACCESS_CODE_LINE_BYTES) {
+        line.zeroize();
+        return Err(PrintError::InvalidAccessCode(format!(
+            "access code input exceeds maximum line length of {MAX_STDIN_ACCESS_CODE_LINE_BYTES} bytes"
+        )));
+    }
     while line.ends_with('\n') || line.ends_with('\r') {
         line.pop();
     }
@@ -699,20 +698,20 @@ fn read_access_code_interactive(printer_id: &str) -> Result<AccessCode, PrintErr
         let _ = write!(stderr, "Enter LAN Access Code for '{printer_id}': ");
         let _ = stderr.flush();
         // SAFETY: `tcgetattr`/`tcsetattr` operate on valid `termios` storage for TTY `STDIN_FILENO`.
-        unsafe {
+        // Fail closed if disabling echo fails so the access code is never echoed to the terminal.
+        let guard = unsafe {
             let mut orig: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(fd, &raw mut orig) == 0 {
-                let mut no_echo = orig;
-                no_echo.c_lflag &= !libc::ECHO;
-                if libc::tcsetattr(fd, libc::TCSANOW, &raw const no_echo) == 0 {
-                    Some(TermiosEchoGuard { fd, original: orig })
-                } else {
-                    None
-                }
-            } else {
-                None
+            if libc::tcgetattr(fd, &raw mut orig) != 0 {
+                return Err(PrintError::Io(io::Error::last_os_error()));
             }
-        }
+            let mut no_echo = orig;
+            no_echo.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &raw const no_echo) != 0 {
+                return Err(PrintError::Io(io::Error::last_os_error()));
+            }
+            TermiosEchoGuard { fd, original: orig }
+        };
+        Some(guard)
     } else {
         None
     };
@@ -736,9 +735,10 @@ fn resolve_access_code(
                     "environment variable '{var}' is not set or not valid UTF-8"
                 ))
             })?;
-            let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
-            raw.zeroize();
-            AccessCode::new(trimmed)
+            while raw.ends_with('\n') || raw.ends_with('\r') {
+                raw.pop();
+            }
+            AccessCode::new(raw)
         }
         AccessCodeSource::Prompt => read_access_code_interactive(printer_id),
     }
@@ -795,10 +795,10 @@ fn build_profile_from_onboard(
         )));
     }
     if let Some(ref label) = opts.label
-        && (label.is_empty() || label.chars().count() > 64)
+        && (label.trim().is_empty() || label.chars().count() > 64)
     {
         return Err(PrintError::ConfigError(
-            "label must be 1..=64 characters".to_owned(),
+            "label must be 1..=64 non-blank characters".to_owned(),
         ));
     }
     if let Some(ref acct) = opts.keychain_account {
@@ -830,17 +830,6 @@ fn build_profile_from_onboard(
     })
 }
 
-fn run_onboard_with_store(
-    opts: &OnboardOptions,
-    config_path: &Path,
-    access_code: &AccessCode,
-    store: &dyn CredentialStore,
-    resolved_tls_pin: Option<String>,
-) -> Result<FleetConfig, PrintError> {
-    let profile = build_profile_from_onboard(opts, resolved_tls_pin)?;
-    onboard_printer_profile(config_path, profile, access_code, opts.set_default, store)
-}
-
 fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
     if raw_args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
@@ -862,7 +851,7 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
     };
 
     // Validate non-secret arguments before prompting for credentials or probing LAN.
-    let preflight = match build_profile_from_onboard(&opts, opts.tls_cert_sha256.clone()) {
+    let mut profile = match build_profile_from_onboard(&opts, opts.tls_cert_sha256.clone()) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("owo-printd onboard: invalid printer configuration: {err}");
@@ -870,8 +859,8 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
         }
     };
 
-    let resolved_tls_pin = if opts.probe_tls {
-        let addr = match LanGuard::strict().socket_addr(preflight.lan_ip, preflight.mqtt_port) {
+    if opts.probe_tls {
+        let addr = match LanGuard::strict().socket_addr(profile.lan_ip, profile.mqtt_port) {
             Ok(a) => a,
             Err(err) => {
                 eprintln!("owo-printd onboard: invalid LAN address for TLS probe: {err}");
@@ -889,17 +878,15 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
             }
         };
         match rt.block_on(probe_tofu_tls_fingerprint(addr, TOFU_PROBE_TIMEOUT)) {
-            Ok(fp) => Some(fp),
+            Ok(fp) => profile.tls_cert_sha256 = Some(fp),
             Err(err) => {
                 eprintln!("owo-printd onboard: TOFU TLS probe failed: {err}");
                 return ExitCode::FAILURE;
             }
         }
-    } else {
-        preflight.tls_cert_sha256.clone()
-    };
+    }
 
-    let access_code = match resolve_access_code(&opts.access_code_source, preflight.id.as_str()) {
+    let access_code = match resolve_access_code(&opts.access_code_source, profile.id.as_str()) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("owo-printd onboard: {err}");
@@ -907,13 +894,19 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
         }
     };
 
+    let printer_id = profile.id.to_string();
+    let schema_model = profile.schema_model_str();
+    let lan_ip = profile.lan_ip;
+    let credential_key = profile.credential_key().to_owned();
+    let tls_pin = profile.tls_cert_sha256.clone();
+
     let store = default_credential_store();
-    let saved = match run_onboard_with_store(
-        &opts,
+    let saved = match onboard_printer_profile(
         &config_path,
+        profile,
         &access_code,
+        opts.set_default,
         store.as_ref(),
-        resolved_tls_pin.clone(),
     ) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -931,18 +924,13 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
         eprintln!("owo-printd onboard: warning: failed to seed H2C presets: {err}");
     }
 
-    let pin_note = match resolved_tls_pin {
+    let pin_note = match tls_pin {
         Some(ref fp) => format!(" tls_cert_sha256={fp}"),
         None => String::new(),
     };
     println!(
-        "Onboarded printer '{}' ({} @ {}) -> {} (keychain='{}', service='{}', printers={}){pin_note}",
-        preflight.id,
-        preflight.schema_model_str(),
-        preflight.lan_ip,
+        "Onboarded printer '{printer_id}' ({schema_model} @ {lan_ip}) -> {} (keychain='{credential_key}', service='{DEFAULT_KEYCHAIN_SERVICE}', printers={}){pin_note}",
         config_path.display(),
-        preflight.credential_key(),
-        DEFAULT_KEYCHAIN_SERVICE,
         saved.printers.len(),
     );
     ExitCode::SUCCESS
@@ -964,36 +952,37 @@ fn ordered_printers(config: &FleetConfig) -> Vec<&PrinterProfile> {
 }
 
 async fn connect_printer_resilient(printer_id: String, backend: Arc<BambuLanBackend>) {
+    // Retry initial connection until BambuMqttClient's internal event loop owns ongoing reconnects.
+    let mut err_rx = backend.error_receiver();
     let mut backoff = PRINTER_CONNECT_INITIAL_BACKOFF;
     loop {
         match backend.connect().await {
-            Ok(()) => {
-                backoff = PRINTER_CONNECT_INITIAL_BACKOFF;
-                let mut err_rx = backend.error_receiver();
-                let _ = err_rx.borrow_and_update();
-                loop {
-                    if err_rx.changed().await.is_err() {
-                        return;
-                    }
-                    let maybe_err = err_rx.borrow().clone();
-                    if let Some(session_err) = maybe_err {
-                        eprintln!(
-                            "owo-printd: printer '{printer_id}' session error ({session_err:?}); reconnecting in {}s",
-                            backoff.as_secs()
-                        );
-                        break;
-                    }
-                }
-            }
+            Ok(()) => break,
             Err(err) => {
                 eprintln!(
                     "owo-printd: printer '{printer_id}' offline ({err}); retrying in {}s",
                     backoff.as_secs()
                 );
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(PRINTER_CONNECT_MAX_BACKOFF);
             }
         }
-        tokio::time::sleep(backoff).await;
-        backoff = backoff.saturating_mul(2).min(PRINTER_CONNECT_MAX_BACKOFF);
+    }
+
+    // Monitor async session errors without competing with BambuMqttClient's internal reconnect loop.
+    if let Some(session_err) = err_rx.borrow_and_update().clone() {
+        eprintln!("owo-printd: printer '{printer_id}' session error: {session_err:?}");
+        if matches!(session_err, MqttSessionError::TlsPinMismatch { .. }) {
+            return;
+        }
+    }
+    while err_rx.changed().await.is_ok() {
+        if let Some(session_err) = err_rx.borrow().clone() {
+            eprintln!("owo-printd: printer '{printer_id}' session error: {session_err:?}");
+            if matches!(session_err, MqttSessionError::TlsPinMismatch { .. }) {
+                return;
+            }
+        }
     }
 }
 
@@ -1048,6 +1037,11 @@ fn main() -> ExitCode {
         }
     }
 
+    if doctor_json && !doctor {
+        eprintln!("owo-printd: --json is only valid together with --doctor");
+        return ExitCode::FAILURE;
+    }
+
     let socket_path = resolve_effective_socket(cli_socket.as_deref());
     let config_path = match resolve_effective_config(cli_config.as_deref()) {
         Ok(p) => p,
@@ -1071,7 +1065,9 @@ fn main() -> ExitCode {
         return print_doctor_report(&report, doctor_json);
     }
 
-    if let Some(parent) = config_path.parent()
+    // Only enforce 0700 on OwO's own print directory; never mutate arbitrary --config parents.
+    if cli_config.is_none()
+        && let Some(parent) = config_path.parent()
         && let Err(err) = ensure_private_dir(parent)
     {
         eprintln!(
@@ -1285,13 +1281,8 @@ mod tests {
 
         let store = InMemoryCredentialStore::new();
         let secret = AccessCode::parse("98765432")?;
-        let cfg = run_onboard_with_store(
-            &opts,
-            &config_path,
-            &secret,
-            &store,
-            opts.tls_cert_sha256.clone(),
-        )?;
+        let profile = build_profile_from_onboard(&opts, opts.tls_cert_sha256.clone())?;
+        let cfg = onboard_printer_profile(&config_path, profile, &secret, opts.set_default, &store)?;
         assert_eq!(cfg.printers.len(), 1);
         assert_eq!(cfg.printers[0].tls_cert_sha256, Some("ab".repeat(32)));
 
@@ -1331,6 +1322,26 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn read_access_code_from_reader_caps_oversized_input_and_rejects_blank_label() {
+        let huge = format!("{}\n", "a".repeat(512));
+        let err = read_access_code_from_reader(io::Cursor::new(huge.as_bytes()));
+        assert!(matches!(err, Err(PrintError::InvalidAccessCode(_))));
+
+        if let Ok(opts) = parse_onboard_args(vec![
+            "--id".to_owned(),
+            "h2c".to_owned(),
+            "--ip".to_owned(),
+            "192.168.1.50".to_owned(),
+            "--serial".to_owned(),
+            "01P00A450100001".to_owned(),
+            "--label".to_owned(),
+            "   ".to_owned(),
+        ]) {
+            assert!(build_profile_from_onboard(&opts, None).is_err());
+        }
     }
 
     #[tokio::test]

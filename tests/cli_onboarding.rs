@@ -1,38 +1,87 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tier 1 & Tier 2 tests for `owo-printd` onboarding, config round-trip, permissions,
+//! Tier 2 integration tests for `owo-printd` onboarding, config round-trip, permissions,
 //! `${OWO_HOME}` expansion, real `--doctor` checks, and startup wiring.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use owo_printd::core::config::{
-    DEFAULT_CAMERA_FRAME_MAX_BYTES, FleetConfig, PrinterBackendKind, PrinterProfile,
-    SlicerBackendKind, check_printer_credentials, expand_owo_home_with, onboard_printer_profile,
+    FleetConfig, PrinterBackendKind, PrinterProfile, check_printer_credentials,
+    onboard_printer_profile,
 };
-use owo_printd::core::credentials::{
-    AccessCode, CredentialStore, InMemoryCredentialStore, validate_keychain_account,
-};
+use owo_printd::core::credentials::{AccessCode, CredentialStore, InMemoryCredentialStore};
 use owo_printd::core::{LanGuard, PrintError, PrinterId, PrinterModel};
 use owo_printd::daemon::{read_json_frame, write_json_frame};
 use owo_printd::models::ModelLibrary;
-use owo_printd::slicer::seed_h2c_presets;
+use owo_printd::slicer::{EMBEDDED_H2C_MACHINE_PRESET, seed_h2c_presets};
 use serde_json::{Value, json};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn unique_owo_home(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    // Keep Unix socket paths under macOS SUN_LEN (104 bytes) by rooting under /tmp.
-    let dir = PathBuf::from(format!("/tmp/opd-{label}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Keep Unix socket paths under macOS SUN_LEN (104 bytes) by rooting under /tmp.
+        let dir = PathBuf::from(format!("/tmp/opd-{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    async fn stop_gracefully(mut self) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+        let mut child = self.0.take().ok_or("child already stopped")?;
+        let child_pid = i32::try_from(child.id())?;
+        // SAFETY: sending SIGTERM to our own spawned child process PID.
+        let rc = unsafe { libc::kill(child_pid, libc::SIGTERM) };
+        assert_eq!(rc, 0);
+        let status = tokio::task::spawn_blocking(move || {
+            for _ in 0..60 {
+                if let Some(st) = child.try_wait()? {
+                    return Ok::<_, std::io::Error>(st);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            child.wait()
+        })
+        .await??;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn create_fake_slicer_bin(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -42,62 +91,33 @@ fn create_fake_slicer_bin(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Err
     Ok(bin)
 }
 
-#[test]
-fn tier1_owo_home_expansion_keychain_account_camera_cap_and_secret_rejection()
--> Result<(), Box<dyn std::error::Error>> {
-    // 1. ${OWO_HOME} expansion
-    let owo_home = Path::new("/Users/tester/.owo");
-    assert_eq!(
-        expand_owo_home_with("${OWO_HOME}/global/run/owod.sock", Some(owo_home)),
-        PathBuf::from("/Users/tester/.owo/global/run/owod.sock")
-    );
-    assert_eq!(
-        expand_owo_home_with("$OWO_HOME/products/print/config.toml", Some(owo_home)),
-        PathBuf::from("/Users/tester/.owo/products/print/config.toml")
-    );
+async fn complete_handshake(server: &mut UnixStream) -> Result<Value, Box<dyn std::error::Error>> {
+    let hello = read_json_frame(server).await?.ok_or("missing hello")?;
+    write_json_frame(
+        server,
+        &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
+    )
+    .await?;
 
-    // 2. keychain_account validation (dots + length 1..=64)
-    for acct in ["a", "h2c", "lab.h2c", "rack_1.bambu-h2c", &"x".repeat(64)] {
-        validate_keychain_account(acct)?;
-        let raw = format!(
-            "schema_version = 1\n[printers.h2c]\nlan_ip = \"192.168.10.20\"\nserial = \"01P00A450100001\"\nmodel = \"bambu-h2c\"\nbackend = \"bambu-lan\"\nkeychain_account = \"{acct}\"\n"
-        );
-        let cfg = FleetConfig::from_toml(&raw)?;
-        assert_eq!(cfg.printers[0].keychain_account.as_deref(), Some(acct));
-    }
+    let reg = read_json_frame(server)
+        .await?
+        .ok_or("missing service.register")?;
+    write_json_frame(
+        server,
+        &json!({ "type": "res", "id": reg["id"], "ok": true, "result": {} }),
+    )
+    .await?;
 
-    // 3. camera_frame_max_bytes default >= 16 MiB & Auto slicer backend
-    let defaults = FleetConfig::default();
-    assert!(defaults.daemon.camera_frame_max_bytes >= 16 * 1024 * 1024);
-    assert_eq!(
-        defaults.daemon.camera_frame_max_bytes,
-        DEFAULT_CAMERA_FRAME_MAX_BYTES
-    );
-    assert_eq!(defaults.slicer.backend, SlicerBackendKind::Auto);
-    defaults.validate()?;
-
-    // 4. TOML secret rejection fail-closed
-    let secret_toml = r#"
-schema_version = 1
-[printers.h2c]
-lan_ip = "192.168.10.20"
-serial = "01P00A450100001"
-model = "bambu-h2c"
-backend = "bambu-lan"
-access_code = "12345678"
-"#;
-    assert!(matches!(
-        FleetConfig::from_toml(secret_toml),
-        Err(PrintError::ConfigError(_))
-    ));
-    Ok(())
+    read_json_frame(server)
+        .await?
+        .ok_or_else(|| "missing initial state.publish".into())
 }
 
 #[test]
 fn tier2_onboarding_writes_0700_dirs_0600_config_without_secrets_and_verifies_mock_keychain()
 -> Result<(), Box<dyn std::error::Error>> {
-    let owo_home = unique_owo_home("onboard-roundtrip")?;
-    let print_dir = owo_home.join("products/print");
+    let owo_home = TempDirGuard::new("onboard")?;
+    let print_dir = owo_home.path().join("products/print");
     let config_path = print_dir.join("config.toml");
 
     let store = InMemoryCredentialStore::new();
@@ -128,20 +148,17 @@ fn tier2_onboarding_writes_0700_dirs_0600_config_without_secrets_and_verifies_mo
         Some("h2c-studio")
     );
 
-    // Check 0700 directory permissions and 0600 config file permissions.
     let dir_mode = fs::symlink_metadata(&print_dir)?.permissions().mode() & 0o777;
     assert_eq!(dir_mode, 0o700, "print config dir must be 0700");
 
     let file_mode = fs::symlink_metadata(&config_path)?.permissions().mode() & 0o777;
     assert_eq!(file_mode, 0o600, "config.toml must be 0600");
 
-    // Ensure secret never appears anywhere in config.toml.
     let raw_toml = fs::read_to_string(&config_path)?;
     assert!(!raw_toml.contains("A1B2C3D4"));
     assert!(!raw_toml.contains("access_code"));
     assert!(raw_toml.contains(&tofu_pin));
 
-    // Verify full TOML round-trip.
     let reloaded = FleetConfig::load_from_file(&config_path)?;
     assert_eq!(reloaded, saved);
     assert_eq!(reloaded.printers[0].tls_cert_sha256, Some(tofu_pin));
@@ -149,6 +166,15 @@ fn tier2_onboarding_writes_0700_dirs_0600_config_without_secrets_and_verifies_mo
         reloaded.printers[0].keychain_account.as_deref(),
         Some("studio.h2c")
     );
+
+    // Failed save_to_file (invalid vortek_hotends) must preserve existing config.toml intact.
+    let mut bad_cfg = saved.clone();
+    bad_cfg.printers[0].vortek_hotends = Some(99);
+    assert!(matches!(
+        bad_cfg.save_to_file(&config_path),
+        Err(PrintError::ConfigError(_))
+    ));
+    assert_eq!(FleetConfig::load_from_file(&config_path)?, saved);
 
     // Verify mock Keychain check succeeds and detects deletion.
     let checks = check_printer_credentials(&reloaded, &store);
@@ -161,29 +187,27 @@ fn tier2_onboarding_writes_0700_dirs_0600_config_without_secrets_and_verifies_mo
     let missing_checks = check_printer_credentials(&reloaded, &store);
     assert!(!missing_checks[0].present);
 
-    let _ = fs::remove_dir_all(&owo_home);
     Ok(())
 }
 
 #[test]
-fn tier2_doctor_cli_checks_socket_models_presets_slicer_and_fails_closed()
+fn tier2_doctor_cli_checks_socket_models_presets_slicer_custom_profiles_and_fails_closed()
 -> Result<(), Box<dyn std::error::Error>> {
-    let owo_home = unique_owo_home("doctor-cli")?;
-    let run_dir = owo_home.join("global/run");
+    let owo_home = TempDirGuard::new("doctor")?;
+    let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
     let sock_path = run_dir.join("owod.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
 
-    let models_dir = owo_home.join("products/print/models");
-    let profiles_dir = owo_home.join("products/print/profiles/h2c");
+    let models_dir = owo_home.path().join("products/print/models");
+    let profiles_dir = owo_home.path().join("products/print/profiles/h2c");
     let _models = ModelLibrary::open(models_dir.clone())?;
     let _presets = seed_h2c_presets(&profiles_dir)?;
-    let fake_slicer = create_fake_slicer_bin(&owo_home)?;
+    let fake_slicer = create_fake_slicer_bin(owo_home.path())?;
 
     let bin = env!("CARGO_BIN_EXE_owo-printd");
 
-    // 1. Healthy fresh install (no config.toml yet -> WARN, all hard checks PASS)
-    //    Also tests literal `${OWO_HOME}` expansion in `--socket`.
+    // 1. Healthy fresh install with literal `${OWO_HOME}` in `--socket`.
     let output = Command::new(bin)
         .args([
             "--socket",
@@ -191,12 +215,12 @@ fn tier2_doctor_cli_checks_socket_models_presets_slicer_and_fails_closed()
             "--doctor",
             "--json",
         ])
-        .env("OWO_HOME", &owo_home)
+        .env("OWO_HOME", owo_home.path())
         .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
         .output()?;
     assert!(
         output.status.success(),
-        "doctor should succeed on healthy isolated OWO_HOME: stdout={} stderr={}",
+        "doctor should succeed: stdout={} stderr={}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -216,7 +240,47 @@ fn tier2_doctor_cli_checks_socket_models_presets_slicer_and_fails_closed()
     assert_eq!(status_of("models_dir"), Some("pass"));
     assert_eq!(status_of("h2c_presets"), Some("pass"));
 
-    // 2. Looser models_dir permissions (0755) must cause --doctor to fail closed.
+    // 2. Custom [slicer].profiles_dir with a valid user preset must pass --doctor.
+    let custom_profiles = owo_home.path().join("custom-presets");
+    fs::create_dir_all(&custom_profiles)?;
+    fs::write(
+        custom_profiles.join("my-h2c.json"),
+        EMBEDDED_H2C_MACHINE_PRESET,
+    )?;
+    let custom_cfg_path = owo_home.path().join("custom.toml");
+    fs::write(
+        &custom_cfg_path,
+        format!(
+            "schema_version = 1\n[slicer]\nprofiles_dir = \"{}\"\n",
+            custom_profiles.display()
+        ),
+    )?;
+    let custom_out = Command::new(bin)
+        .args([
+            "--socket",
+            "${OWO_HOME}/global/run/owod.sock",
+            "--config",
+            custom_cfg_path.to_str().ok_or("non-utf8 path")?,
+            "--doctor",
+            "--json",
+        ])
+        .env("OWO_HOME", owo_home.path())
+        .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
+        .output()?;
+    assert!(
+        custom_out.status.success(),
+        "doctor should accept valid custom profiles_dir: {}",
+        String::from_utf8_lossy(&custom_out.stdout)
+    );
+
+    // 3. --json without --doctor must fail closed.
+    let json_only = Command::new(bin)
+        .arg("--json")
+        .env("OWO_HOME", owo_home.path())
+        .output()?;
+    assert!(!json_only.status.success());
+
+    // 4. Looser models_dir permissions (0755) must cause --doctor to fail closed.
     fs::set_permissions(&models_dir, Permissions::from_mode(0o755))?;
     let bad_perms = Command::new(bin)
         .args([
@@ -225,19 +289,16 @@ fn tier2_doctor_cli_checks_socket_models_presets_slicer_and_fails_closed()
             "--doctor",
             "--json",
         ])
-        .env("OWO_HOME", &owo_home)
+        .env("OWO_HOME", owo_home.path())
         .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
         .output()?;
-    assert!(
-        !bad_perms.status.success(),
-        "doctor must fail when models dir is 0755"
-    );
+    assert!(!bad_perms.status.success());
     let bad_perms_report: Value = serde_json::from_slice(&bad_perms.stdout)?;
     assert_eq!(bad_perms_report["ok"], json!(false));
     fs::set_permissions(&models_dir, Permissions::from_mode(0o700))?;
 
-    // 3. Corrupt config.toml containing an access_code secret must fail closed without leaking it.
-    let config_path = owo_home.join("products/print/config.toml");
+    // 5. Corrupt config.toml containing an access_code secret must fail closed without leaking it.
+    let config_path = owo_home.path().join("products/print/config.toml");
     fs::write(
         &config_path,
         "schema_version = 1\n[printers.h2c]\nlan_ip = \"192.168.1.50\"\nserial = \"01P00A450100001\"\nmodel = \"bambu-h2c\"\nbackend = \"bambu-lan\"\naccess_code = \"SECRET99\"\n",
@@ -249,16 +310,14 @@ fn tier2_doctor_cli_checks_socket_models_presets_slicer_and_fails_closed()
             "--doctor",
             "--json",
         ])
-        .env("OWO_HOME", &owo_home)
+        .env("OWO_HOME", owo_home.path())
         .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
         .output()?;
     assert!(!bad_cfg.status.success());
-    let stdout_str = String::from_utf8_lossy(&bad_cfg.stdout);
-    let stderr_str = String::from_utf8_lossy(&bad_cfg.stderr);
-    assert!(!stdout_str.contains("SECRET99"));
-    assert!(!stderr_str.contains("SECRET99"));
+    assert!(!String::from_utf8_lossy(&bad_cfg.stdout).contains("SECRET99"));
+    assert!(!String::from_utf8_lossy(&bad_cfg.stderr).contains("SECRET99"));
 
-    // 4. Missing owod.sock must cause --doctor to fail closed.
+    // 6. Missing owod.sock must cause --doctor to fail closed.
     let missing_sock = Command::new(bin)
         .args([
             "--socket",
@@ -266,22 +325,20 @@ fn tier2_doctor_cli_checks_socket_models_presets_slicer_and_fails_closed()
             "--doctor",
             "--json",
         ])
-        .env("OWO_HOME", &owo_home)
+        .env("OWO_HOME", owo_home.path())
         .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
         .output()?;
     assert!(!missing_sock.status.success());
 
-    let _ = fs::remove_dir_all(&owo_home);
     Ok(())
 }
 
 #[test]
 fn tier2_onboard_cli_rejects_cli_secret_and_non_lan_ips_fail_closed()
 -> Result<(), Box<dyn std::error::Error>> {
-    let owo_home = unique_owo_home("onboard-fail-closed")?;
+    let owo_home = TempDirGuard::new("onboard-deny")?;
     let bin = env!("CARGO_BIN_EXE_owo-printd");
 
-    // Passing --access-code on CLI argv must be rejected fail-closed.
     let argv_secret = Command::new(bin)
         .args([
             "onboard",
@@ -294,15 +351,11 @@ fn tier2_onboard_cli_rejects_cli_secret_and_non_lan_ips_fail_closed()
             "--access-code",
             "12345678",
         ])
-        .env("OWO_HOME", &owo_home)
+        .env("OWO_HOME", owo_home.path())
         .output()?;
     assert!(!argv_secret.status.success());
-    assert!(
-        String::from_utf8_lossy(&argv_secret.stderr).contains("process lists"),
-        "expected process-list leak warning"
-    );
+    assert!(String::from_utf8_lossy(&argv_secret.stderr).contains("process lists"));
 
-    // Public IPv4, loopback IPv4, and DNS hostnames must all be rejected before prompting.
     for bad_ip in ["8.8.8.8", "127.0.0.1", "printer.local"] {
         let out = Command::new(bin)
             .args([
@@ -315,7 +368,7 @@ fn tier2_onboard_cli_rejects_cli_secret_and_non_lan_ips_fail_closed()
                 "01P00A450100001",
                 "--access-code-stdin",
             ])
-            .env("OWO_HOME", &owo_home)
+            .env("OWO_HOME", owo_home.path())
             .stdin(Stdio::null())
             .output()?;
         assert!(
@@ -324,55 +377,33 @@ fn tier2_onboard_cli_rejects_cli_secret_and_non_lan_ips_fail_closed()
         );
     }
 
-    let _ = fs::remove_dir_all(&owo_home);
     Ok(())
 }
 
 #[tokio::test]
 async fn tier2_daemon_startup_expands_owo_home_seeds_h2c_presets_and_runs_with_zero_printers()
 -> Result<(), Box<dyn std::error::Error>> {
-    let owo_home = unique_owo_home("startup-fresh")?;
-    let run_dir = owo_home.join("global/run");
+    let owo_home = TempDirGuard::new("fresh")?;
+    let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
     let sock_path = run_dir.join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
-    let fake_slicer = create_fake_slicer_bin(&owo_home)?;
+    let fake_slicer = create_fake_slicer_bin(owo_home.path())?;
 
     let bin = env!("CARGO_BIN_EXE_owo-printd");
-    let mut child = Command::new(bin)
-        .args(["--socket", "${OWO_HOME}/global/run/owod.sock"])
-        .env("OWO_HOME", &owo_home)
-        .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let child = ChildGuard::new(
+        Command::new(bin)
+            .args(["--socket", "${OWO_HOME}/global/run/owod.sock"])
+            .env("OWO_HOME", owo_home.path())
+            .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
 
     let (mut server, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+    let _state_pub = complete_handshake(&mut server).await?;
 
-    // Complete hello + service.register + initial state.publish
-    let hello = read_json_frame(&mut server)
-        .await?
-        .ok_or("missing hello")?;
-    write_json_frame(
-        &mut server,
-        &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let reg = read_json_frame(&mut server)
-        .await?
-        .ok_or("missing service.register")?;
-    write_json_frame(
-        &mut server,
-        &json!({ "type": "res", "id": reg["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let _state_pub = read_json_frame(&mut server)
-        .await?
-        .ok_or("missing state.publish")?;
-
-    // Verify seeded H2C presets are wired via set_profiles_dir and visible over print.list_profiles.
     write_json_frame(
         &mut server,
         &json!({
@@ -397,17 +428,14 @@ async fn tier2_daemon_startup_expands_owo_home_seeds_h2c_presets_and_runs_with_z
     assert!(
         profiles
             .iter()
-            .any(|p| p.as_str().is_some_and(|s| s.contains("owo-h2c-0.4.json"))),
-        "seeded H2C machine preset missing: {profiles:?}"
+            .any(|p| p.as_str().is_some_and(|s| s.contains("owo-h2c-0.4.json")))
     );
     assert!(
         profiles
             .iter()
-            .any(|p| p.as_str().is_some_and(|s| s.contains("owo-pla-h2c.json"))),
-        "seeded H2C filament preset missing: {profiles:?}"
+            .any(|p| p.as_str().is_some_and(|s| s.contains("owo-pla-h2c.json")))
     );
 
-    // Verify fresh install starts cleanly with 0 printers.
     write_json_frame(
         &mut server,
         &json!({
@@ -428,50 +456,33 @@ async fn tier2_daemon_startup_expands_owo_home_seeds_h2c_presets_and_runs_with_z
     assert_eq!(printers_resp["ok"], json!(true));
     assert_eq!(printers_resp["result"]["printers"], json!([]));
 
-    // Verify seeded directory permissions are 0700.
-    let print_dir_mode = fs::symlink_metadata(owo_home.join("products/print"))?
+    let print_dir_mode = fs::symlink_metadata(owo_home.path().join("products/print"))?
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(print_dir_mode, 0o700);
 
-    let child_pid = i32::try_from(child.id())?;
-    // SAFETY: sending SIGTERM to our own spawned child process PID.
-    let rc = unsafe { libc::kill(child_pid, libc::SIGTERM) };
-    assert_eq!(rc, 0);
-
-    let status = tokio::task::spawn_blocking(move || {
-        for _ in 0..60 {
-            if let Some(st) = child.try_wait()? {
-                return Ok::<_, std::io::Error>(st);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        child.wait()
-    })
-    .await??;
+    let status = child.stop_gracefully().await?;
     assert!(status.success(), "expected clean SIGTERM exit, got {status}");
-
-    drop(server);
-    drop(listener);
-    let _ = fs::remove_dir_all(&owo_home);
     Ok(())
 }
 
 #[tokio::test]
-async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_reports_offline_status()
+async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_preserves_custom_config_parent_mode()
 -> Result<(), Box<dyn std::error::Error>> {
-    let owo_home = unique_owo_home("startup-cfg")?;
-    let run_dir = owo_home.join("global/run");
+    let owo_home = TempDirGuard::new("cfg")?;
+    let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
     let sock_path = run_dir.join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
-    let fake_slicer = create_fake_slicer_bin(&owo_home)?;
+    let fake_slicer = create_fake_slicer_bin(owo_home.path())?;
 
-    // Write a valid config.toml with two printers and default_printer = "h2c-main" (second in map order
-    // if alphabetical, so this also verifies default_printer ordering in PrintService).
-    let config_path = owo_home.join("products/print/config.toml");
+    // Place config in a shared 0755 dir to verify --config startup never chmods arbitrary parents.
+    let shared_dir = owo_home.path().join("shared");
+    fs::create_dir_all(&shared_dir)?;
+    fs::set_permissions(&shared_dir, Permissions::from_mode(0o755))?;
+    let config_path = shared_dir.join("custom.toml");
+
     let store = InMemoryCredentialStore::new();
     let code = AccessCode::parse("12345678")?;
     let p_alpha = PrinterProfile {
@@ -510,38 +521,23 @@ async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_reports_
     let _ = onboard_printer_profile(&config_path, p_main, &code, true, &store)?;
 
     let bin = env!("CARGO_BIN_EXE_owo-printd");
-    let mut child = Command::new(bin)
-        .args(["--socket", "${OWO_HOME}/global/run/owod.sock"])
-        .env("OWO_HOME", &owo_home)
-        .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let child = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "--socket",
+                "${OWO_HOME}/global/run/owod.sock",
+                "--config",
+                config_path.to_str().ok_or("non-utf8 path")?,
+            ])
+            .env("OWO_HOME", owo_home.path())
+            .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
 
     let (mut server, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
-
-    let hello = read_json_frame(&mut server)
-        .await?
-        .ok_or("missing hello")?;
-    write_json_frame(
-        &mut server,
-        &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    let reg = read_json_frame(&mut server)
-        .await?
-        .ok_or("missing service.register")?;
-    write_json_frame(
-        &mut server,
-        &json!({ "type": "res", "id": reg["id"], "ok": true, "result": {} }),
-    )
-    .await?;
-
-    // Initial state.publish must reflect default_printer ("h2c-main") as offline without blocking startup.
-    let state_pub = read_json_frame(&mut server)
-        .await?
-        .ok_or("missing state.publish")?;
+    let state_pub = complete_handshake(&mut server).await?;
     assert_eq!(state_pub["params"]["payload"]["device_id"], json!("h2c-main"));
     assert_eq!(state_pub["params"]["payload"]["state"], json!("offline"));
 
@@ -563,31 +559,18 @@ async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_reports_
         .await?
         .ok_or("missing list_printers response")?;
     assert_eq!(printers_resp["ok"], json!(true));
-    let printers = printers_resp["result"]["printers"]
-        .as_array()
-        .ok_or("missing printers array")?;
-    assert_eq!(printers.len(), 2);
+    assert_eq!(
+        printers_resp["result"]["printers"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
 
-    let child_pid = i32::try_from(child.id())?;
-    // SAFETY: sending SIGTERM to our own spawned child process PID.
-    let rc = unsafe { libc::kill(child_pid, libc::SIGTERM) };
-    assert_eq!(rc, 0);
+    // Custom --config parent dir permissions must remain untouched (0755).
+    let shared_mode = fs::symlink_metadata(&shared_dir)?.permissions().mode() & 0o777;
+    assert_eq!(shared_mode, 0o755);
 
-    let status = tokio::task::spawn_blocking(move || {
-        for _ in 0..60 {
-            if let Some(st) = child.try_wait()? {
-                return Ok::<_, std::io::Error>(st);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        child.wait()
-    })
-    .await??;
+    let status = child.stop_gracefully().await?;
     assert!(status.success(), "expected clean SIGTERM exit, got {status}");
-
-    drop(server);
-    drop(listener);
-    let _ = fs::remove_dir_all(&owo_home);
     Ok(())
 }

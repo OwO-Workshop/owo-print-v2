@@ -61,7 +61,7 @@ pub fn expand_owo_home_with(raw: &str, owo_home: Option<&Path>) -> PathBuf {
         return root.to_path_buf();
     }
     if let Some(rest) = raw.strip_prefix("$OWO_HOME/") {
-        return root.join(rest);
+        return root.join(rest.trim_start_matches('/'));
     }
     PathBuf::from(raw)
 }
@@ -475,9 +475,9 @@ impl FleetConfig {
                 )));
             }
 
-            if profile.name.trim().is_empty() {
+            if profile.name.trim().is_empty() || profile.name.chars().count() > 64 {
                 return Err(PrintError::ConfigError(format!(
-                    "printer '{}' name must not be empty",
+                    "printer '{}' label/name must be 1..=64 non-blank characters",
                     profile.id
                 )));
             }
@@ -529,6 +529,31 @@ impl FleetConfig {
             if profile.mqtt_port == 0 || profile.ftps_port == 0 || profile.camera_port == Some(0) {
                 return Err(PrintError::ConfigError(format!(
                     "printer '{}' ports must be 1..=65535",
+                    profile.id
+                )));
+            }
+
+            if profile.vortek_hotends.is_some_and(|n| !(1..=12).contains(&n)) {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' vortek_hotends must be 1..=12",
+                    profile.id
+                )));
+            }
+
+            if profile.ams_units.is_some_and(|n| n > 4) {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' ams_units must be 0..=4",
+                    profile.id
+                )));
+            }
+
+            if profile
+                .machine_profile
+                .as_ref()
+                .is_some_and(|m| m.is_empty() || m.len() > 256)
+            {
+                return Err(PrintError::ConfigError(format!(
+                    "printer '{}' machine_profile must be 1..=256 bytes",
                     profile.id
                 )));
             }
@@ -626,8 +651,8 @@ impl FleetConfig {
                     serial: profile.serial.clone(),
                     model: profile.schema_model_str().to_owned(),
                     backend: profile.backend,
-                    mqtt_port: Some(profile.mqtt_port),
-                    ftps_port: Some(profile.ftps_port),
+                    mqtt_port: profile.mqtt_port,
+                    ftps_port: profile.ftps_port,
                     camera_port: profile.camera_port,
                     tls_cert_sha256: profile.tls_cert_sha256.clone(),
                     keychain_account: profile.keychain_account.clone(),
@@ -698,25 +723,18 @@ impl FleetConfig {
         Self::from_toml(&raw)
     }
 
-    /// Saves `self` atomically to `path` (`0700` parent dir, `0600` file, symlink-safe)
-    /// and verifies the written file round-trips cleanly through [`Self::load_from_file`].
+    /// Saves `self` atomically to `path` (`0700` newly created dirs, `0600` file, symlink-safe)
+    /// and verifies the staged file round-trips through [`Self::load_from_file`] before replacing `path`.
     pub fn save_to_file(&self, path: &Path) -> Result<(), PrintError> {
         let rendered = self.to_toml()?;
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && (meta.file_type().is_symlink() || !meta.is_file())
-        {
-            return Err(PrintError::ConfigError(format!(
-                "config path '{}' must be a regular non-symlink file",
-                path.display()
-            )));
-        }
-        let parent = path.parent().ok_or_else(|| {
-            PrintError::ConfigError(format!(
-                "config path '{}' has no parent directory",
-                path.display()
-            ))
-        })?;
-        ensure_private_dir(parent)?;
+        let _ = Self::from_toml(&rendered)?;
+        validate_config_target(path)?;
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        ensure_config_parent_dir(parent)?;
 
         let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".config.toml.tmp.{}.{seq}", std::process::id());
@@ -729,9 +747,11 @@ impl FleetConfig {
                 .mode(0o600)
                 .open(&tmp_path)?;
             file.write_all(rendered.as_bytes())?;
+            file.set_permissions(Permissions::from_mode(0o600))?;
             file.sync_all()?;
             drop(file);
-            fs::set_permissions(&tmp_path, Permissions::from_mode(0o600))?;
+            // Verify full round-trip on the staged file BEFORE replacing any existing config.toml.
+            let _verified = Self::load_from_file(&tmp_path)?;
             fs::rename(&tmp_path, path)?;
             Ok(())
         })();
@@ -741,7 +761,6 @@ impl FleetConfig {
             return Err(err);
         }
 
-        let _verified = Self::load_from_file(path)?;
         Ok(())
     }
 
@@ -786,10 +805,8 @@ struct PrinterProfileTomlOut {
     serial: String,
     model: String,
     backend: PrinterBackendKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mqtt_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ftps_port: Option<u16>,
+    mqtt_port: u16,
+    ftps_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     camera_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -804,7 +821,32 @@ struct PrinterProfileTomlOut {
     machine_profile: Option<String>,
 }
 
-/// Ensures `dir` exists as a non-symlink directory with owner-only `0700` permissions.
+fn validate_config_target(path: &Path) -> Result<(), PrintError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(PrintError::ConfigError(format!(
+            "config path '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_config_parent_dir(parent: &Path) -> Result<(), PrintError> {
+    match fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(PrintError::ConfigError(format!(
+            "config parent '{}' is not a directory",
+            parent.display()
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => ensure_private_dir(parent),
+        Err(err) => Err(PrintError::Io(err)),
+    }
+}
+
+/// Ensures `dir` exists as a non-symlink directory with owner-only `0700` permissions,
+/// applying `fchmod` via an `O_NOFOLLOW | O_DIRECTORY` file descriptor to avoid symlink races.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), PrintError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -814,20 +856,30 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), PrintError> {
                     dir.display()
                 )));
             }
-            if meta.permissions().mode() & 0o777 != 0o700 {
-                fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-            }
-            Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(dir)?;
-            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-            Ok(())
         }
-        Err(err) => Err(PrintError::Io(err)),
+        Err(err) => return Err(PrintError::Io(err)),
     }
+
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => PrintError::ConfigError(format!(
+                "directory '{}' must be a regular non-symlink directory",
+                dir.display()
+            )),
+            _ => PrintError::Io(err),
+        })?;
+    if dir_fd.metadata()?.permissions().mode() & 0o777 != 0o700 {
+        dir_fd.set_permissions(Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Result of checking Keychain credential presence for a single configured printer.
@@ -879,6 +931,7 @@ pub fn onboard_printer_profile(
     set_default: bool,
     store: &dyn CredentialStore,
 ) -> Result<FleetConfig, PrintError> {
+    validate_config_target(config_path)?;
     let mut config = match FleetConfig::load_from_file(config_path) {
         Ok(existing) => existing,
         Err(PrintError::Io(err)) if err.kind() == io::ErrorKind::NotFound => FleetConfig::default(),
@@ -886,8 +939,16 @@ pub fn onboard_printer_profile(
     };
     let key = profile.credential_key().to_owned();
     config.upsert_printer(profile, set_default)?;
+    let _ = config.to_toml()?;
+
+    let had_existing_key = store.has_access_code(&key).unwrap_or(false);
     store_and_verify_access_code(store, &key, access_code)?;
-    config.save_to_file(config_path)?;
+    if let Err(err) = config.save_to_file(config_path) {
+        if !had_existing_key {
+            let _ = store.delete_access_code(&key);
+        }
+        return Err(err);
+    }
     Ok(config)
 }
 
@@ -921,6 +982,10 @@ access_code = "12345678"
         assert_eq!(
             expand_owo_home_with("$OWO_HOME/products/print/config.toml", Some(home)),
             PathBuf::from("/tmp/owo-custom/products/print/config.toml")
+        );
+        assert_eq!(
+            expand_owo_home_with("$OWO_HOME//etc/passwd", Some(home)),
+            PathBuf::from("/tmp/owo-custom/etc/passwd")
         );
         assert_eq!(
             expand_owo_home_with("$OWO_HOME", Some(home)),
