@@ -7,8 +7,8 @@
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -28,39 +28,24 @@ pub const OWO_CTL_PROTOCOL: &str = "owo-ctl";
 /// `owo-ctl` v2 wire protocol version.
 pub const OWO_CTL_VERSION: &str = "2.0.0";
 
-/// Canonical `owo-ctl` peer role for product daemons.
-pub const OWO_CTL_ROLE: &str = "product";
-
-/// Negotiated `hello.features` advertised by `owo-printd`.
-pub const OWO_CTL_FEATURES: [&str; 1] = ["scm_rights"];
-
-/// Canonical `hello` and `service.register` capabilities advertised by `owo-printd`.
-pub const OWO_CTL_CAPABILITIES: [&str; 3] = ["commands", "events.emit", "state.publish"];
-
-/// Canonical `owo-ctl` `ErrorCode` wire string for unknown methods.
-pub const ERROR_CODE_METHOD_NOT_FOUND: &str = "METHOD_NOT_FOUND";
-
 /// Maximum control-plane frame payload size (`256 KiB`).
 pub const MAX_FRAME_BYTES: usize = 262_144;
-
-/// Maximum `ErrorObject.message` byte length enforced by `owo-ctl`.
-pub const MAX_ERROR_MESSAGE_BYTES: usize = 1_024;
 
 /// Environment variable overriding the `owod` Unix socket path.
 pub const ENV_OWO_CTL_SOCK: &str = "OWO_CTL_SOCK";
 
-/// Minimum clamped `hub.draining` reconnect delay (`50 ms`).
-const MIN_DRAIN_RECONNECT_MS: u64 = 50;
-
-/// Maximum clamped `hub.draining` reconnect delay (`10 s`).
-const MAX_DRAIN_RECONNECT_MS: u64 = 10_000;
-
-/// Default `hub.draining` reconnect delay (`250 ms`).
-const DEFAULT_DRAIN_RECONNECT_MS: u64 = 250;
+const OWO_CTL_CAPABILITIES: [&str; 3] = ["commands", "events.emit", "state.publish"];
+const MAX_ERROR_MESSAGE_BYTES: usize = 1_024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN_PIPE_WR_FD: AtomicI32 = AtomicI32::new(-1);
 static SHUTDOWN_SIGNALLED: AtomicBool = AtomicBool::new(false);
+// Process-lifetime self-pipe ends so the async-signal handler never races a closed fd.
+static SHUTDOWN_PIPE: OnceLock<(
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+)> = OnceLock::new();
 
 /// Errors returned by the `owod` daemon transport and session loop.
 #[derive(Debug, Error)]
@@ -89,9 +74,7 @@ impl Default for ReconnectConfig {
     }
 }
 
-/// Computes the next exponential backoff duration, clamped at `max_backoff`.
-#[must_use]
-pub fn next_backoff(current: Duration, max_backoff: Duration) -> Duration {
+fn next_backoff(current: Duration, max_backoff: Duration) -> Duration {
     let floor = if current.is_zero() {
         Duration::from_millis(1)
     } else {
@@ -117,35 +100,43 @@ pub fn resolve_socket_path(cli_socket: Option<&Path>) -> PathBuf {
     home.join(".owo/global/run/owod.sock")
 }
 
-/// Builds a canonical `owo-ctl` v2 `hello` request params object.
-#[must_use]
-pub fn build_hello_params(pid: u32, version: &str, instance_id: &str) -> Value {
+fn build_hello_params(pid: u32, version: &str, instance_id: &str) -> Value {
     json!({
         "protocol": OWO_CTL_PROTOCOL,
         "protocol_version": OWO_CTL_VERSION,
         "min_protocol_version": OWO_CTL_VERSION,
         "max_frame_bytes": MAX_FRAME_BYTES,
-        "role": OWO_CTL_ROLE,
+        "role": "product",
         "client": {
             "service_id": PRINT_SERVICE_ID,
             "version": version,
             "pid": pid,
             "instance_id": instance_id,
         },
-        "features": OWO_CTL_FEATURES,
+        "features": ["scm_rights"],
         "capabilities": OWO_CTL_CAPABILITIES,
     })
 }
 
-/// Builds a canonical `owo-ctl` v2 `service.register` request params object.
-#[must_use]
-pub fn build_register_params(pid: u32, version: &str) -> Value {
+fn build_register_params(pid: u32, version: &str) -> Value {
     json!({
         "service_id": PRINT_SERVICE_ID,
         "version": version,
         "pid": pid,
         "capabilities": OWO_CTL_CAPABILITIES,
         "abilities": print_ability_manifest(),
+    })
+}
+
+fn build_state_publish_notify(payload: &Map<String, Value>) -> Value {
+    json!({
+        "type": "notify",
+        "method": "state.publish",
+        "params": {
+            "service_id": PRINT_SERVICE_ID,
+            "key": PRINT_STATUS_STATE_KEY,
+            "payload": payload,
+        },
     })
 }
 
@@ -172,7 +163,8 @@ fn truncate_error_message(msg: &str) -> &str {
     if end == 0 { "error" } else { &msg[..end] }
 }
 
-async fn write_json_frame_to<W: AsyncWrite + Unpin>(
+/// Writes a single `u32 BE` length-prefixed JSON frame.
+pub async fn write_json_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,
 ) -> Result<(), DaemonError> {
@@ -189,11 +181,6 @@ async fn write_json_frame_to<W: AsyncWrite + Unpin>(
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
-}
-
-/// Writes a single `u32 BE` length-prefixed JSON frame.
-pub async fn write_json_frame(stream: &mut UnixStream, value: &Value) -> Result<(), DaemonError> {
-    write_json_frame_to(stream, value).await
 }
 
 /// Reads a single `u32 BE` length-prefixed JSON frame, returning `Ok(None)` on clean EOF.
@@ -274,6 +261,10 @@ impl FrameReader {
     }
 }
 
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|&v| v).await;
+}
+
 async fn send_request_expect_ok<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     frame_reader: &mut FrameReader,
     reader: &mut R,
@@ -288,7 +279,7 @@ async fn send_request_expect_ok<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         "method": method,
         "params": params,
     });
-    write_json_frame_to(writer, &req).await?;
+    write_json_frame(writer, &req).await?;
     loop {
         let resp = frame_reader
             .next_frame(reader)
@@ -297,7 +288,7 @@ async fn send_request_expect_ok<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         match resp.get("type").and_then(Value::as_str) {
             Some("ping") => {
                 let ts_ms = resp.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
-                write_json_frame_to(writer, &json!({ "type": "pong", "ts_ms": ts_ms })).await?;
+                write_json_frame(writer, &json!({ "type": "pong", "ts_ms": ts_ms })).await?;
             }
             Some("notify") => {}
             Some("res") if resp.get("id").and_then(Value::as_u64) == Some(id) => {
@@ -330,7 +321,48 @@ async fn wait_telemetry_change(
 enum SessionOutcome {
     Shutdown,
     Disconnected,
-    Draining { reconnect_after: Duration },
+}
+
+async fn perform_handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    frame_reader: &mut FrameReader,
+    reader: &mut R,
+    writer: &mut W,
+    service: &Arc<PrintService>,
+) -> Result<(Option<watch::Receiver<Option<PrinterTelemetry>>>, Map<String, Value>), DaemonError> {
+    let pid = std::process::id();
+    let version = env!("CARGO_PKG_VERSION");
+    let instance_id = generate_instance_id(pid);
+
+    // Client request IDs must be strictly odd (1, 3, 5, ...) per owo-ctl v2 parity rules.
+    send_request_expect_ok(
+        frame_reader,
+        reader,
+        writer,
+        1,
+        "hello",
+        build_hello_params(pid, version, &instance_id),
+    )
+    .await?;
+
+    send_request_expect_ok(
+        frame_reader,
+        reader,
+        writer,
+        3,
+        "service.register",
+        build_register_params(pid, version),
+    )
+    .await?;
+
+    // Mark watch seen before publishing initial print.status to prevent duplicate emits.
+    let mut telem_rx = service.default_telemetry_receiver();
+    if let Some(ref mut rx) = telem_rx {
+        let _ = rx.borrow_and_update();
+    }
+    let initial_status = service.current_status_payload();
+    write_json_frame(writer, &build_state_publish_notify(&initial_status)).await?;
+
+    Ok((telem_rx, initial_status))
 }
 
 async fn run_daemon_session_inner(
@@ -343,81 +375,40 @@ async fn run_daemon_session_inner(
         return Ok(SessionOutcome::Shutdown);
     }
 
-    let pid = std::process::id();
-    let version = env!("CARGO_PKG_VERSION");
-    let instance_id = generate_instance_id(pid);
     let (mut reader, mut writer) = stream.split();
     let mut frame_reader = FrameReader::new();
 
-    // 1. Frame #1: hello
-    send_request_expect_ok(
-        &mut frame_reader,
-        &mut reader,
-        &mut writer,
-        1,
-        "hello",
-        build_hello_params(pid, version, &instance_id),
-    )
-    .await?;
-
-    // 2. Frame #2: service.register with lean 13-tool AbilityManifest
-    send_request_expect_ok(
-        &mut frame_reader,
-        &mut reader,
-        &mut writer,
-        2,
-        "service.register",
-        build_register_params(pid, version),
-    )
-    .await?;
-
-    // 3. Frame #3: state.publish initial print.status (mark watch seen first to avoid duplicate publish)
-    let mut telem_rx = service.default_telemetry_receiver();
-    if let Some(ref mut rx) = telem_rx {
-        let _ = rx.borrow_and_update();
-    }
-    let mut last_published = service.current_status_payload();
-    send_request_expect_ok(
-        &mut frame_reader,
-        &mut reader,
-        &mut writer,
-        3,
-        "state.publish",
-        json!({
-            "service_id": PRINT_SERVICE_ID,
-            "key": PRINT_STATUS_STATE_KEY,
-            "payload": last_published,
-        }),
-    )
-    .await?;
+    let (mut telem_rx, mut last_published) = tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => {
+            let _ = writer.shutdown().await;
+            return Ok(SessionOutcome::Shutdown);
+        }
+        res = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            perform_handshake(&mut frame_reader, &mut reader, &mut writer, service),
+        ) => {
+            res.map_err(|_| DaemonError::Protocol("owod handshake timed out".to_owned()))??
+        }
+    };
     *handshaken = true;
 
-    // 4. Reactive state.publish + service.call dispatch loop
+    // Reactive state.publish + service.call dispatch loop
     loop {
         tokio::select! {
             biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    let _ = writer.shutdown().await;
-                    return Ok(SessionOutcome::Shutdown);
-                }
+            () = wait_shutdown(shutdown) => {
+                let _ = writer.shutdown().await;
+                return Ok(SessionOutcome::Shutdown);
             }
             telem_res = wait_telemetry_change(telem_rx.as_mut()) => {
                 match telem_res {
                     Ok(()) => {
                         let next_payload = service.current_status_payload();
                         if next_payload != last_published {
-                            write_json_frame_to(
+                            write_json_frame(
                                 &mut writer,
-                                &json!({
-                                    "type": "notify",
-                                    "method": "state.publish",
-                                    "params": {
-                                        "service_id": PRINT_SERVICE_ID,
-                                        "key": PRINT_STATUS_STATE_KEY,
-                                        "payload": next_payload,
-                                    },
-                                }),
+                                &build_state_publish_notify(&next_payload),
                             )
                             .await?;
                             last_published = next_payload;
@@ -436,28 +427,16 @@ async fn run_daemon_session_inner(
                 match frame_type {
                     "ping" => {
                         let ts_ms = frame.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
-                        write_json_frame_to(
+                        write_json_frame(
                             &mut writer,
                             &json!({ "type": "pong", "ts_ms": ts_ms }),
                         )
                         .await?;
                     }
-                    "notify" => {
-                        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-                        if method == "hub.draining" {
-                            let ms = frame
-                                .get("params")
-                                .and_then(|p| p.get("reconnect_after_ms"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(DEFAULT_DRAIN_RECONNECT_MS)
-                                .clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS);
-                            return Ok(SessionOutcome::Draining {
-                                reconnect_after: Duration::from_millis(ms),
-                            });
-                        }
-                    }
                     "req" => {
-                        let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let Some(id) = frame.get("id").and_then(Value::as_u64).filter(|&v| v >= 1) else {
+                            continue;
+                        };
                         let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
                         let params = frame
                             .get("params")
@@ -478,7 +457,7 @@ async fn run_daemon_session_inner(
 
                             match service.handle_call(action, &arguments).await {
                                 Ok(result) => {
-                                    write_json_frame_to(
+                                    write_json_frame(
                                         &mut writer,
                                         &json!({
                                             "type": "res",
@@ -491,7 +470,7 @@ async fn run_daemon_session_inner(
                                 }
                                 Err(err) => {
                                     let msg = err.to_string();
-                                    write_json_frame_to(
+                                    write_json_frame(
                                         &mut writer,
                                         &json!({
                                             "type": "res",
@@ -508,14 +487,14 @@ async fn run_daemon_session_inner(
                             }
                         } else {
                             let msg = format!("unsupported inbound method '{method}'");
-                            write_json_frame_to(
+                            write_json_frame(
                                 &mut writer,
                                 &json!({
                                     "type": "res",
                                     "id": id,
                                     "ok": false,
                                     "error": {
-                                        "code": ERROR_CODE_METHOD_NOT_FOUND,
+                                        "code": "METHOD_NOT_FOUND",
                                         "message": truncate_error_message(&msg),
                                     },
                                 }),
@@ -541,24 +520,13 @@ pub async fn run_daemon_session(
     Ok(())
 }
 
-/// Runs a single `owod` v2 session until EOF, error, or graceful `shutdown` signal.
-pub async fn run_daemon_session_with_shutdown(
-    stream: UnixStream,
-    service: Arc<PrintService>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), DaemonError> {
-    let mut handshaken = false;
-    let _ = run_daemon_session_inner(stream, &service, &mut shutdown, &mut handshaken).await?;
-    Ok(())
-}
-
 async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
     if *shutdown.borrow() {
         return true;
     }
     tokio::select! {
         biased;
-        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+        () = wait_shutdown(shutdown) => true,
         () = tokio::time::sleep(delay) => false,
     }
 }
@@ -577,48 +545,39 @@ pub async fn connect_and_run_with_shutdown(
             return Ok(());
         }
 
-        let stream = match UnixStream::connect(socket_path).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                eprintln!(
-                    "owo-printd: connect to {} failed ({err}); retrying in {}ms",
-                    socket_path.display(),
-                    backoff.as_millis()
-                );
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    return Ok(());
+        let stream = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => return Ok(()),
+            res = UnixStream::connect(socket_path) => match res {
+                Ok(stream) => stream,
+                Err(err) => {
+                    eprintln!(
+                        "owo-printd: connect to {} failed ({err}); retrying in {}ms",
+                        socket_path.display(),
+                        backoff.as_millis()
+                    );
+                    if sleep_or_shutdown(backoff, &mut shutdown).await {
+                        return Ok(());
+                    }
+                    backoff = next_backoff(backoff, config.max_backoff);
+                    continue;
                 }
-                backoff = next_backoff(backoff, config.max_backoff);
-                continue;
             }
         };
 
         let mut handshaken = false;
         match run_daemon_session_inner(stream, &service, &mut shutdown, &mut handshaken).await {
             Ok(SessionOutcome::Shutdown) => return Ok(()),
-            Ok(SessionOutcome::Draining { reconnect_after }) => {
-                backoff = config.initial_backoff;
-                if sleep_or_shutdown(reconnect_after, &mut shutdown).await {
-                    return Ok(());
-                }
-            }
-            Ok(SessionOutcome::Disconnected) => {
+            outcome => {
                 if handshaken {
                     backoff = config.initial_backoff;
                 }
-                if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    return Ok(());
+                if let Err(err) = outcome {
+                    eprintln!(
+                        "owo-printd: owod session ended ({err}); reconnecting in {}ms",
+                        backoff.as_millis()
+                    );
                 }
-                backoff = next_backoff(backoff, config.max_backoff);
-            }
-            Err(err) => {
-                if handshaken {
-                    backoff = config.initial_backoff;
-                }
-                eprintln!(
-                    "owo-printd: owod session ended ({err}); reconnecting in {}ms",
-                    backoff.as_millis()
-                );
                 if sleep_or_shutdown(backoff, &mut shutdown).await {
                     return Ok(());
                 }
@@ -628,72 +587,100 @@ pub async fn connect_and_run_with_shutdown(
     }
 }
 
+#[cfg(target_os = "macos")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: macOS libc exports `__error` returning thread-local errno storage.
+    unsafe { libc::__error() }
+}
+
+#[cfg(not(target_os = "macos"))]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: POSIX/Linux libc exports `__errno_location` returning thread-local errno storage.
+    unsafe { libc::__errno_location() }
+}
+
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    // SAFETY: preserving thread-local errno across async-signal-safe `libc::write`.
+    let saved_errno = unsafe { *errno_ptr() };
     SHUTDOWN_SIGNALLED.store(true, Ordering::SeqCst);
     let fd = SHUTDOWN_PIPE_WR_FD.load(Ordering::Acquire);
     if fd >= 0 {
         let byte = [1u8];
-        // SAFETY: `libc::write` is POSIX async-signal-safe; `fd` is an open non-blocking
-        // local socket write end kept alive by `ShutdownSignalGuard`.
+        // SAFETY: `libc::write` is POSIX async-signal-safe; `fd` is a process-lifetime non-blocking
+        // local socket write end stored in `SHUTDOWN_PIPE_WRITE`.
         unsafe {
             let _ = libc::write(fd, byte.as_ptr().cast(), 1);
         }
     }
+    // SAFETY: restoring thread-local errno before returning from signal handler.
+    unsafe {
+        *errno_ptr() = saved_errno;
+    }
 }
 
 struct ShutdownSignalGuard {
-    _write_end: std::os::unix::net::UnixStream,
     watcher_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for ShutdownSignalGuard {
     fn drop(&mut self) {
-        SHUTDOWN_PIPE_WR_FD.store(-1, Ordering::SeqCst);
         self.watcher_task.abort();
     }
 }
 
+// shortcut: uses raw libc::sigaction + self-pipe because Cargo.toml is locked outside #6;
+// upgrade to tokio::signal::unix when Cargo.toml enables tokio's "signal" feature.
 fn install_shutdown_signal_watcher() -> io::Result<(ShutdownSignalGuard, watch::Receiver<bool>)> {
-    let (read_std, write_std) = std::os::unix::net::UnixStream::pair()?;
-    read_std.set_nonblocking(true)?;
-    write_std.set_nonblocking(true)?;
+    let (read_ref, write_ref) = match SHUTDOWN_PIPE.get() {
+        Some(pair) => pair,
+        None => {
+            let (read_std, write_std) = std::os::unix::net::UnixStream::pair()?;
+            read_std.set_nonblocking(true)?;
+            write_std.set_nonblocking(true)?;
+            SHUTDOWN_PIPE.get_or_init(|| (read_std, write_std))
+        }
+    };
+    // Clone & register with Tokio BEFORE publishing the fd or installing signal handlers.
+    let mut read_async = UnixStream::from_std(read_ref.try_clone()?)?;
 
-    SHUTDOWN_PIPE_WR_FD.store(write_std.as_raw_fd(), Ordering::Release);
+    SHUTDOWN_PIPE_WR_FD.store(write_ref.as_raw_fd(), Ordering::Release);
 
     // SAFETY: `handle_shutdown_signal` is an `extern "C"` function that performs only
-    // async-signal-safe atomic stores and a non-blocking `libc::write`.
+    // async-signal-safe atomic stores, errno save/restore, and a non-blocking `libc::write`.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
+        let mut prev_term: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
         sa.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&raw mut sa.sa_mask);
-        if libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut()) != 0 {
-            SHUTDOWN_PIPE_WR_FD.store(-1, Ordering::SeqCst);
+        if libc::sigaction(libc::SIGTERM, &raw const sa, &raw mut prev_term) != 0 {
             return Err(io::Error::last_os_error());
         }
         if libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut()) != 0 {
-            SHUTDOWN_PIPE_WR_FD.store(-1, Ordering::SeqCst);
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            let _ = libc::sigaction(libc::SIGTERM, &raw const prev_term, std::ptr::null_mut());
+            return Err(err);
         }
     }
 
     let already_signalled = SHUTDOWN_SIGNALLED.load(Ordering::SeqCst);
     let (shutdown_tx, shutdown_rx) = watch::channel(already_signalled);
 
-    let mut read_async = UnixStream::from_std(read_std)?;
     let watcher_task = tokio::spawn(async move {
         let mut buf = [0u8; 16];
-        let _ = read_async.read(&mut buf).await;
-        let _ = shutdown_tx.send(true);
+        loop {
+            match read_async.read(&mut buf).await {
+                Ok(n) if n > 0 => {
+                    let _ = shutdown_tx.send(true);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(_) | Err(_) => break,
+            }
+        }
     });
 
-    Ok((
-        ShutdownSignalGuard {
-            _write_end: write_std,
-            watcher_task,
-        },
-        shutdown_rx,
-    ))
+    Ok((ShutdownSignalGuard { watcher_task }, shutdown_rx))
 }
 
 /// Connects outbound-only to `socket_path` over `AF_UNIX`, reconnects with exponential backoff,
@@ -787,6 +774,11 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
+        // A spurious `false` update must not exit early; only `true` triggers shutdown.
+        let _ = tx.send(false);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!handle.is_finished());
+
         let _ = tx.send(true);
         tokio::time::timeout(Duration::from_secs(1), handle).await???;
         let _ = std::fs::remove_dir_all(&dir);

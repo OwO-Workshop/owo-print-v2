@@ -233,11 +233,13 @@ fn sample_telemetry() -> PrinterTelemetry {
 async fn perform_and_verify_handshake(
     server: &mut UnixStream,
 ) -> Result<(Value, Value, Value), Box<dyn std::error::Error>> {
-    // 1. Expect hello
+    // 1. Expect hello (odd client req.id == 1)
     let hello = read_json_frame(server)
         .await?
         .ok_or("missing hello frame")?;
     assert_eq!(hello.get("type"), Some(&json!("req")));
+    let hello_id = hello["id"].as_u64().ok_or("hello missing numeric id")?;
+    assert!(hello_id >= 1 && hello_id % 2 == 1, "client req.id must be odd: {hello_id}");
     assert_eq!(hello.get("method"), Some(&json!("hello")));
     let hparams = &hello["params"];
     assert_eq!(hparams["protocol"], json!("owo-ctl"));
@@ -265,11 +267,13 @@ async fn perform_and_verify_handshake(
     )
     .await?;
 
-    // 2. Expect service.register with all 13 tools and valid v2 manifest
+    // 2. Expect service.register with odd client req.id (3), all 13 tools, and valid v2 manifest
     let reg = read_json_frame(server)
         .await?
         .ok_or("missing service.register frame")?;
     assert_eq!(reg.get("type"), Some(&json!("req")));
+    let reg_id = reg["id"].as_u64().ok_or("service.register missing numeric id")?;
+    assert!(reg_id > hello_id && reg_id % 2 == 1, "client req.id must be strictly odd: {reg_id}");
     assert_eq!(reg.get("method"), Some(&json!("service.register")));
     assert_eq!(
         reg["params"]["capabilities"],
@@ -318,20 +322,14 @@ async fn perform_and_verify_handshake(
     )
     .await?;
 
-    // 3. Expect initial state.publish on print.status
+    // 3. Expect initial state.publish notify on print.status
     let state_pub = read_json_frame(server)
         .await?
         .ok_or("missing state.publish frame")?;
+    assert_eq!(state_pub.get("type"), Some(&json!("notify")));
     assert_eq!(state_pub.get("method"), Some(&json!("state.publish")));
     assert_eq!(state_pub["params"]["service_id"], json!(PRINT_SERVICE_ID));
     assert_eq!(state_pub["params"]["key"], json!(PRINT_STATUS_STATE_KEY));
-    if state_pub.get("type") == Some(&json!("req")) {
-        write_json_frame(
-            server,
-            &json!({ "type": "res", "id": state_pub["id"], "ok": true, "result": {} }),
-        )
-        .await?;
-    }
 
     Ok((hello, reg, state_pub))
 }
@@ -427,7 +425,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let mut live_publishes = Vec::new();
 
-    // 4. "Print the Benchy boat in green" workflow over service.call:
+    // 4. "Print the Benchy boat in green" workflow over service.call (even server req IDs):
     let models_res = send_service_call(
         &mut server,
         10,
@@ -442,7 +440,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let status_res = send_service_call(
         &mut server,
-        11,
+        12,
         "print.get_status",
         json!({}),
         &mut live_publishes,
@@ -454,7 +452,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
     let sliced_out_path = base.join("benchy_green.gcode.3mf");
     let slice_res = send_service_call(
         &mut server,
-        12,
+        14,
         "print.slice",
         json!({
             "model": "benchy",
@@ -474,7 +472,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let start_res = send_service_call(
         &mut server,
-        13,
+        16,
         "print.start_job",
         json!({
             "file": sliced_file,
@@ -489,7 +487,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let pause_res = send_service_call(
         &mut server,
-        14,
+        18,
         "print.pause_job",
         json!({}),
         &mut live_publishes,
@@ -499,7 +497,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let resume_res = send_service_call(
         &mut server,
-        15,
+        20,
         "print.resume_job",
         json!({}),
         &mut live_publishes,
@@ -509,7 +507,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let cancel_res = send_service_call(
         &mut server,
-        16,
+        22,
         "print.cancel_job",
         json!({}),
         &mut live_publishes,
@@ -520,7 +518,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
     // Verify canonical SCREAMING_SNAKE_CASE error codes (INVALID_PARAMS, METHOD_NOT_FOUND, UNAVAILABLE).
     let invalid_resp = send_service_call_raw(
         &mut server,
-        17,
+        24,
         "print.set_speed",
         json!({ "speed": "warp9" }),
         &mut live_publishes,
@@ -531,7 +529,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let unknown_action_resp = send_service_call_raw(
         &mut server,
-        18,
+        26,
         "print.no_such_action",
         json!({}),
         &mut live_publishes,
@@ -542,7 +540,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
 
     let missing_printer_resp = send_service_call_raw(
         &mut server,
-        19,
+        28,
         "print.get_status",
         json!({ "printer_id": "nonexistent-printer" }),
         &mut live_publishes,
@@ -562,7 +560,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
         &mut server,
         &json!({
             "type": "req",
-            "id": 20,
+            "id": 30,
             "method": "bogus.method",
             "params": {}
         }),
@@ -576,7 +574,7 @@ async fn full_owod_session_prints_benchy_in_green_and_publishes_live_state()
             live_publishes.push(frame);
             continue;
         }
-        if frame.get("type") == Some(&json!("res")) && frame.get("id") == Some(&json!(20)) {
+        if frame.get("type") == Some(&json!("res")) && frame.get("id") == Some(&json!(30)) {
             break frame;
         }
     };

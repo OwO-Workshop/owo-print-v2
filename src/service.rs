@@ -1020,13 +1020,14 @@ mod tests {
         assert_eq!(surf.surface, "print");
         assert_eq!(surf.path.as_deref(), Some("view"));
         // Verify surface ID satisfies owod `^[a-z0-9][a-z0-9_-]{0,31}$`.
+        let surf_bytes = surf.surface.as_bytes();
         assert!(
-            !surf.surface.is_empty()
-                && surf.surface.len() <= 32
-                && surf
-                    .surface
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            !surf_bytes.is_empty()
+                && surf_bytes.len() <= 32
+                && (surf_bytes[0].is_ascii_lowercase() || surf_bytes[0].is_ascii_digit())
+                && surf_bytes[1..]
+                    .iter()
+                    .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
         );
 
         for cmd in &manifest.commands {
