@@ -4,9 +4,9 @@
 //! `--load-filaments`).
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -18,6 +18,144 @@ use crate::slicer::error::{PlateError, SlicerError};
 pub const MAX_PRESET_BYTES: u64 = 1024 * 1024;
 const MAX_PRESET_NAME_LEN: usize = 256;
 const MAX_INHERIT_DEPTH: usize = 16;
+
+/// Relative path under `$OWO_HOME` (or `~/.owo`) for seeded H2C starter presets.
+pub const DEFAULT_PROFILES_REL_PATH: &str = "products/print/profiles/h2c";
+
+/// Embedded starter H2C 0.4 mm machine preset JSON.
+pub const EMBEDDED_H2C_MACHINE_PRESET: &str =
+    include_str!("../../profiles/h2c/machine/owo-h2c-0.4.json");
+
+/// Embedded starter H2C 0.20 mm standard process preset JSON.
+pub const EMBEDDED_H2C_PROCESS_PRESET: &str =
+    include_str!("../../profiles/h2c/process/owo-0.20mm-standard-h2c.json");
+
+/// Embedded starter H2C PLA filament preset JSON.
+pub const EMBEDDED_H2C_FILAMENT_PRESET: &str =
+    include_str!("../../profiles/h2c/filament/owo-pla-h2c.json");
+
+const H2C_MACHINE_REL: &str = "machine/owo-h2c-0.4.json";
+const H2C_PROCESS_REL: &str = "process/owo-0.20mm-standard-h2c.json";
+const H2C_FILAMENT_REL: &str = "filament/owo-pla-h2c.json";
+
+/// Paths to the seeded starter H2C presets on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeededH2cPresets {
+    pub root: PathBuf,
+    pub machine: PathBuf,
+    pub process: PathBuf,
+    pub filament: PathBuf,
+}
+
+/// Resolves `$OWO_HOME/products/print/profiles/h2c` (or `~/.owo/products/print/profiles/h2c`).
+#[must_use]
+pub fn default_h2c_profiles_dir() -> Option<PathBuf> {
+    if let Some(owo_home) = std::env::var_os("OWO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(owo_home).join(DEFAULT_PROFILES_REL_PATH));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".owo").join(DEFAULT_PROFILES_REL_PATH))
+}
+
+/// Seeds the embedded H2C starter presets into `root` (`0700` dirs, `0600` files) without
+/// overwriting existing user-modified preset files. Rejects symlinked directories or files.
+pub fn seed_h2c_presets(root: &Path) -> Result<SeededH2cPresets, PlateError> {
+    ensure_safe_dir(root)?;
+    let machine = seed_one_preset(root, H2C_MACHINE_REL, EMBEDDED_H2C_MACHINE_PRESET)?;
+    let process = seed_one_preset(root, H2C_PROCESS_REL, EMBEDDED_H2C_PROCESS_PRESET)?;
+    let filament = seed_one_preset(root, H2C_FILAMENT_REL, EMBEDDED_H2C_FILAMENT_PRESET)?;
+    Ok(SeededH2cPresets {
+        root: root.to_path_buf(),
+        machine,
+        process,
+        filament,
+    })
+}
+
+/// Seeds the embedded H2C starter presets into `~/.owo/products/print/profiles/h2c/`.
+pub fn seed_default_h2c_presets() -> Result<SeededH2cPresets, PlateError> {
+    let root = default_h2c_profiles_dir().ok_or_else(|| PlateError::UnsafePath {
+        path: PathBuf::from(DEFAULT_PROFILES_REL_PATH),
+        reason: "cannot resolve profiles directory: neither OWO_HOME nor HOME is set".to_owned(),
+    })?;
+    seed_h2c_presets(&root)
+}
+
+fn ensure_safe_dir(dir: &Path) -> Result<(), PlateError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(PlateError::UnsafePath {
+                    path: dir.to_path_buf(),
+                    reason: "profiles directory must be a non-symlink directory".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir).map_err(|source| PlateError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            Ok(())
+        }
+        Err(source) => Err(PlateError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn seed_one_preset(root: &Path, rel: &str, contents: &str) -> Result<PathBuf, PlateError> {
+    let target = root.join(rel);
+    if let Some(parent) = target.parent() {
+        ensure_safe_dir(parent)?;
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(PlateError::UnsafePath {
+                    path: target,
+                    reason: "preset path must be a regular non-symlink file".to_owned(),
+                });
+            }
+            Ok(target)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&target)
+            {
+                Ok(mut file) => {
+                    file.write_all(contents.as_bytes())
+                        .map_err(|source| PlateError::Io {
+                            path: target.clone(),
+                            source,
+                        })?;
+                    file.sync_all().map_err(|source| PlateError::Io {
+                        path: target.clone(),
+                        source,
+                    })?;
+                    Ok(target)
+                }
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => Ok(target),
+                Err(source) => Err(PlateError::Io {
+                    path: target,
+                    source,
+                }),
+            }
+        }
+        Err(source) => Err(PlateError::Io {
+            path: target,
+            source,
+        }),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetKind {
@@ -365,6 +503,7 @@ fn parse_height(raw: &str) -> Result<f64, String> {
 
 /// Resolves `inherits` and `include` chains against the slicer `.app` bundle's
 /// `Contents/Resources/profiles/` directory, writing flattened `0600` copies into `staging_dir`.
+/// Fails closed if any referenced `inherits` parent or `include` template is missing.
 pub fn flatten_presets_for_bundle(
     binary_path: &Path,
     settings: &[PathBuf],
@@ -375,9 +514,6 @@ pub fn flatten_presets_for_bundle(
         return Ok((settings.to_vec(), filaments.to_vec()));
     };
     let vendors = vendor_dirs(&profiles_root);
-    if vendors.is_empty() {
-        return Ok((settings.to_vec(), filaments.to_vec()));
-    }
     let resolved_settings = settings
         .iter()
         .enumerate()
@@ -424,30 +560,48 @@ fn flatten_one(
     prefix: &str,
     idx: usize,
 ) -> Result<PathBuf, SlicerError> {
-    let Ok(bytes) = read_capped_file(path, MAX_PRESET_BYTES) else {
-        return Ok(path.to_path_buf());
+    let preset_err = |reason: String| SlicerError::InvalidArgument {
+        field: "presets",
+        reason,
     };
-    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&bytes) else {
-        return Ok(path.to_path_buf());
+    let bytes = read_capped_file(path, MAX_PRESET_BYTES)
+        .map_err(|err| preset_err(format!("failed to read preset '{}': {err}", path.display())))?;
+    let Value::Object(fields) = serde_json::from_slice::<Value>(&bytes).map_err(|err| {
+        preset_err(format!(
+            "failed to parse preset '{}' as JSON: {err}",
+            path.display()
+        ))
+    })?
+    else {
+        return Err(preset_err(format!(
+            "preset '{}' must be a JSON object",
+            path.display()
+        )));
     };
-    let Some(kind) = fields
+    let kind = fields
         .get("type")
         .and_then(Value::as_str)
         .filter(|t| matches!(*t, "machine" | "process" | "filament"))
-    else {
-        return Ok(path.to_path_buf());
-    };
-    let has_chain = fields.get("inherits").and_then(Value::as_str).is_some()
-        || fields.get("include").and_then(Value::as_array).is_some();
-    if !has_chain {
+        .ok_or_else(|| {
+            preset_err(format!(
+                "preset '{}' missing valid 'type' (machine, process, or filament)",
+                path.display()
+            ))
+        })?;
+    let has_inherits = fields
+        .get("inherits")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let has_include = fields
+        .get("include")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if !has_inherits && !has_include {
         return Ok(path.to_path_buf());
     }
 
     let mut visited = HashSet::new();
-    let (mut merged, resolved_any) = resolve_chain(&fields, kind, vendors, 0, &mut visited);
-    if !resolved_any {
-        return Ok(path.to_path_buf());
-    }
+    let mut merged = resolve_chain(&fields, kind, vendors, 0, &mut visited)?;
     merged.remove("include");
     merged.remove("post_process");
     if kind == "filament" && !merged.contains_key("filament_colour") {
@@ -458,11 +612,8 @@ fn flatten_one(
     }
 
     let dest = staging_dir.join(format!("resolved-{prefix}-{idx}.json"));
-    let encoded =
-        serde_json::to_vec(&Value::Object(merged)).map_err(|err| SlicerError::InvalidArgument {
-            field: "presets",
-            reason: format!("failed to serialize flattened preset: {err}"),
-        })?;
+    let encoded = serde_json::to_vec(&Value::Object(merged))
+        .map_err(|err| preset_err(format!("failed to serialize flattened preset: {err}")))?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -479,34 +630,49 @@ fn resolve_chain(
     vendors: &[PathBuf],
     depth: usize,
     visited: &mut HashSet<String>,
-) -> (Map<String, Value>, bool) {
+) -> Result<Map<String, Value>, SlicerError> {
     if depth >= MAX_INHERIT_DEPTH {
-        return (fields.clone(), false);
+        return Err(SlicerError::InvalidArgument {
+            field: "presets",
+            reason: format!(
+                "{kind} preset inheritance depth exceeds maximum {MAX_INHERIT_DEPTH}"
+            ),
+        });
     }
     let mut merged = Map::new();
-    let mut resolved_any = false;
 
-    if let Some(parent_name) = fields.get("inherits").and_then(Value::as_str)
-        && let Some((parent_fields, parent_resolved)) =
-            load_and_resolve_bundled(parent_name, kind, vendors, depth + 1, visited)
-    {
-        merged.extend(parent_fields);
-        resolved_any |= parent_resolved;
+    if let Some(parent_val) = fields.get("inherits") {
+        let parent_name = parent_val.as_str().ok_or_else(|| SlicerError::InvalidArgument {
+            field: "presets",
+            reason: format!("{kind} preset 'inherits' must be a string"),
+        })?;
+        if !parent_name.is_empty() {
+            let parent_fields =
+                load_and_resolve_bundled(parent_name, kind, vendors, depth + 1, visited)?;
+            merged.extend(parent_fields);
+        }
     }
 
-    if let Some(includes) = fields.get("include").and_then(Value::as_array) {
-        for inc_name in includes.iter().filter_map(Value::as_str) {
-            if let Some((inc_fields, inc_resolved)) =
-                load_and_resolve_bundled(inc_name, kind, vendors, depth + 1, visited)
-            {
+    if let Some(inc_val) = fields.get("include") {
+        let includes = inc_val.as_array().ok_or_else(|| SlicerError::InvalidArgument {
+            field: "presets",
+            reason: format!("{kind} preset 'include' must be an array of strings"),
+        })?;
+        for item in includes {
+            let inc_name = item.as_str().ok_or_else(|| SlicerError::InvalidArgument {
+                field: "presets",
+                reason: format!("{kind} preset 'include' entries must be strings"),
+            })?;
+            if !inc_name.is_empty() {
+                let inc_fields =
+                    load_and_resolve_bundled(inc_name, kind, vendors, depth + 1, visited)?;
                 merged.extend(inc_fields);
-                resolved_any |= inc_resolved;
             }
         }
     }
 
     merged.extend(fields.clone());
-    (merged, resolved_any)
+    Ok(merged)
 }
 
 fn load_and_resolve_bundled(
@@ -515,22 +681,39 @@ fn load_and_resolve_bundled(
     vendors: &[PathBuf],
     depth: usize,
     visited: &mut HashSet<String>,
-) -> Option<(Map<String, Value>, bool)> {
-    if !is_safe_bundled_name(name) || !visited.insert(name.to_owned()) {
-        return None;
+) -> Result<Map<String, Value>, SlicerError> {
+    if !is_safe_bundled_name(name) {
+        return Err(SlicerError::InvalidArgument {
+            field: "presets",
+            reason: format!("unsafe bundled {kind} preset name '{name}'"),
+        });
+    }
+    if !visited.insert(name.to_owned()) {
+        return Err(SlicerError::InvalidArgument {
+            field: "presets",
+            reason: format!("cyclic {kind} preset inheritance on '{name}'"),
+        });
     }
     let filename = format!("{name}.json");
-    let raw = vendors.iter().find_map(|vendor| {
-        let candidate = vendor.join(kind).join(&filename);
-        let bytes = read_capped_file(&candidate, MAX_PRESET_BYTES).ok()?;
-        let Value::Object(map) = serde_json::from_slice::<Value>(&bytes).ok()? else {
-            return None;
-        };
-        Some(map)
-    })?;
-    let (resolved, _) = resolve_chain(&raw, kind, vendors, depth, visited);
+    let raw = vendors
+        .iter()
+        .find_map(|vendor| {
+            let candidate = vendor.join(kind).join(&filename);
+            let bytes = read_capped_file(&candidate, MAX_PRESET_BYTES).ok()?;
+            let Value::Object(map) = serde_json::from_slice::<Value>(&bytes).ok()? else {
+                return None;
+            };
+            Some(map)
+        })
+        .ok_or_else(|| SlicerError::InvalidArgument {
+            field: "presets",
+            reason: format!(
+                "missing bundled {kind} parent preset '{name}' in slicer profile bundle"
+            ),
+        })?;
+    let resolved = resolve_chain(&raw, kind, vendors, depth, visited)?;
     visited.remove(name);
-    Some((resolved, true))
+    Ok(resolved)
 }
 
 fn is_safe_bundled_name(name: &str) -> bool {
