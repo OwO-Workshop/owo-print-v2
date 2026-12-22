@@ -14,3 +14,11 @@ Single crate `owo-printd` (`src/lib.rs` + `src/bin/owo-printd.rs`):
 - Never use `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or `dbg!()`.
 - Never allow non-LAN IPs, DNS hostnames, or secrets in TOML config.
 - Keep `cargo test` passing with zero compiler or clippy warnings.
+
+## Ticket runbook
+
+- Merge level: Free rein. Agents may merge after reviews and checks pass (`RULE-013`).
+- Deploy: no deploy. Merging to `main` ships nothing on its own; releases are bottled separately via `OwO-Workshop/homebrew-owo`.
+- Merge deploys: no.
+- Autonomous deploy: no.
+- Deploy window and freeze: none.
