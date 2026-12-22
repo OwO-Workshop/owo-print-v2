@@ -3,9 +3,12 @@
 //! Apple Silicon `VideoToolbox` piped hardware decoder (`ffmpeg`) supporting both MJPEG
 //! snapshot mode and raw RGBA8 frame mode for `ShmRegion`.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::mpsc;
 
@@ -17,6 +20,9 @@ use crate::core::{CameraFrame, CameraFrameFormat, PrintError};
 const DECODER_PIPE_QUEUE_CAPACITY: usize = 4;
 const DECODER_STDOUT_CHUNK_BYTES: usize = 16 * 1024;
 const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
+
+/// Maximum bounded tail of `ffmpeg` stderr retained for unexpected-exit diagnostics (`4 KiB`).
+pub const FFMPEG_STDERR_TAIL_MAX_BYTES: usize = 4_096;
 
 const JPEG_MARKER_PREFIX: u8 = 0xFF;
 const JPEG_MARKER_SOI_LO: u8 = 0xD8;
@@ -270,12 +276,78 @@ impl JpegStreamExtractor {
     }
 }
 
+/// Bounded ring buffer retaining the last `max_bytes` of `ffmpeg` stderr without ever
+/// blocking the child process or growing unboundedly in memory.
+#[derive(Debug, Clone)]
+pub struct StderrTailBuffer {
+    max_bytes: usize,
+    buf: VecDeque<u8>,
+}
+
+impl StderrTailBuffer {
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            buf: VecDeque::with_capacity(max_bytes.min(FFMPEG_STDERR_TAIL_MAX_BYTES)),
+        }
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8]) {
+        if self.max_bytes == 0 || chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= self.max_bytes {
+            self.buf.clear();
+            let start = chunk.len() - self.max_bytes;
+            self.buf.extend(&chunk[start..]);
+            return;
+        }
+        let overflow = self
+            .buf
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(self.max_bytes);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(chunk);
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> String {
+        let bytes = self.buf.make_contiguous();
+        // Drop any leading UTF-8 continuation bytes left behind if truncation split a code point.
+        let start = bytes
+            .iter()
+            .position(|&b| (b & 0xC0) != 0x80)
+            .unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[start..]).trim().to_owned()
+    }
+
+    pub fn drain_reader<R: Read>(mut reader: R, max_bytes: usize) -> String {
+        let mut tail = Self::new(max_bytes);
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => tail.push_bytes(&chunk[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        tail.finish()
+    }
+}
+
 struct ChildKillGuard {
     child: Child,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Drop for ChildKillGuard {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -292,6 +364,14 @@ impl PipedVideoToolboxDecoder {
             .send(annex_b_frame)
             .await
             .map_err(|_| PrintError::ProtocolError("VideoToolbox decoder stdin closed".to_owned()))
+    }
+}
+
+fn format_unexpected_decoder_exit(context: &str, stderr_tail: &str) -> String {
+    if stderr_tail.is_empty() {
+        context.to_owned()
+    } else {
+        format!("{context}; stderr tail: {stderr_tail}")
     }
 }
 
@@ -324,13 +404,37 @@ pub(super) fn spawn_videotoolbox_decoder(
                 .collect(),
             None,
         ),
+        RtspsDecoderMode::CustomBinaryRgba {
+            path,
+            width,
+            height,
+        } => (
+            path.as_path(),
+            build_ffmpeg_videotoolbox_rgba_args(codec, *width, *height),
+            Some((*width, *height)),
+        ),
     };
+
+    if let Some((width, height)) = rgba_dims {
+        let frame_len = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                PrintError::ProtocolError("RGBA decoder frame size overflows usize".to_owned())
+            })?;
+        if frame_len == 0 || frame_len > max_frame_bytes {
+            return Err(PrintError::ProtocolError(format!(
+                "RGBA decoder frame size ({frame_len} B) outside 1..={max_frame_bytes}"
+            )));
+        }
+    }
 
     let spawn_res = Command::new(binary_path)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn();
 
     let mut child = match spawn_res {
@@ -363,9 +467,27 @@ pub(super) fn spawn_videotoolbox_decoder(
             "failed to attach stdout pipe to VideoToolbox decoder".to_owned(),
         ));
     };
+    let Some(child_stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(PrintError::ProtocolError(
+            "failed to attach stderr pipe to VideoToolbox decoder".to_owned(),
+        ));
+    };
 
-    let child_guard = ChildKillGuard { child };
+    let stopping = Arc::new(AtomicBool::new(false));
+    let child_guard = ChildKillGuard {
+        child,
+        stopping: Arc::clone(&stopping),
+    };
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(DECODER_PIPE_QUEUE_CAPACITY);
+
+    let stderr_handle = std::thread::Builder::new()
+        .name("owo-rtsps-vt-err".to_owned())
+        .spawn(move || StderrTailBuffer::drain_reader(child_stderr, FFMPEG_STDERR_TAIL_MAX_BYTES))
+        .map_err(|err| {
+            PrintError::ProtocolError(format!("failed spawning decoder stderr thread: {err}"))
+        })?;
 
     std::thread::Builder::new()
         .name("owo-rtsps-vt-in".to_owned())
@@ -384,7 +506,7 @@ pub(super) fn spawn_videotoolbox_decoder(
     std::thread::Builder::new()
         .name("owo-rtsps-vt-out".to_owned())
         .spawn(move || {
-            if let Some((width, height)) = rgba_dims {
+            let exit_reason: String = if let Some((width, height)) = rgba_dims {
                 let frame_len = (width as usize)
                     .saturating_mul(height as usize)
                     .saturating_mul(4);
@@ -403,12 +525,11 @@ pub(super) fn spawn_videotoolbox_decoder(
                                 return;
                             }
                         }
-                        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+                        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                            break "VideoToolbox RGBA decoder exited unexpectedly".to_owned();
+                        }
                         Err(err) => {
-                            let _ = frame_tx.blocking_send(Err(PrintError::ProtocolError(
-                                format!("VideoToolbox RGBA decoder stdout read failed: {err}"),
-                            )));
-                            return;
+                            break format!("VideoToolbox RGBA decoder stdout read failed: {err}");
                         }
                     }
                 }
@@ -418,7 +539,9 @@ pub(super) fn spawn_videotoolbox_decoder(
 
                 loop {
                     match child_stdout.read(&mut buf) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            break "VideoToolbox decoder exited unexpectedly".to_owned();
+                        }
                         Ok(n) => match extractor.push_bytes(&buf[..n]) {
                             Ok(frames) => {
                                 for jpeg_bytes in frames {
@@ -440,13 +563,17 @@ pub(super) fn spawn_videotoolbox_decoder(
                             }
                         },
                         Err(err) => {
-                            let _ = frame_tx.blocking_send(Err(PrintError::ProtocolError(
-                                format!("VideoToolbox decoder stdout read failed: {err}"),
-                            )));
-                            return;
+                            break format!("VideoToolbox decoder stdout read failed: {err}");
                         }
                     }
                 }
+            };
+
+            if !stopping.load(Ordering::Acquire) && !frame_tx.is_closed() {
+                let stderr_tail = stderr_handle.join().unwrap_or_default();
+                let msg = format_unexpected_decoder_exit(&exit_reason, &stderr_tail);
+                eprintln!("owo-printd: {msg}");
+                let _ = frame_tx.blocking_send(Err(PrintError::ProtocolError(msg)));
             }
         })
         .map_err(|err| {
@@ -480,5 +607,63 @@ mod tests {
         assert!(args.contains(&"rawvideo".to_owned()));
         assert!(args.contains(&"rgba".to_owned()));
         assert!(args.contains(&"scale=1280:720".to_owned()));
+    }
+
+    #[test]
+    fn stderr_tail_buffer_retains_bounded_utf8_tail() {
+        let mut buf = StderrTailBuffer::new(16);
+        buf.push_bytes(b"first line of noise\n");
+        buf.push_bytes(b"second line\n");
+        buf.push_bytes(b"fatal: codec err");
+        assert_eq!(buf.finish(), "fatal: codec err");
+
+        // Multi-byte UTF-8 boundary truncation must never corrupt the tail.
+        let mut utf8_buf = StderrTailBuffer::new(4);
+        utf8_buf.push_bytes("ééabc".as_bytes()); // 2 + 2 + 3 = 7 bytes; last 4 bytes split second 'é'
+        assert_eq!(utf8_buf.finish(), "abc");
+    }
+
+    #[tokio::test]
+    async fn unexpected_decoder_exit_reports_bounded_stderr_tail() -> Result<(), PrintError> {
+        let script_dir = std::env::temp_dir().join(format!(
+            "owo-printd-decoder-stderr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&script_dir);
+        std::fs::create_dir_all(&script_dir)?;
+        let script = script_dir.join("failing-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'simulated videotoolbox init failure' >&2\nexit 1\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let mode = RtspsDecoderMode::CustomBinaryRgba {
+            path: script,
+            width: 4,
+            height: 4,
+        };
+        let _decoder = spawn_videotoolbox_decoder(&mode, RtspsVideoCodec::H264, 1024, tx)?;
+        let item = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .map_err(|_| PrintError::ProtocolError("timed out waiting for decoder error".to_owned()))?
+            .ok_or_else(|| PrintError::ProtocolError("decoder channel closed without error".to_owned()))?;
+        let Err(PrintError::ProtocolError(msg)) = item else {
+            return Err(PrintError::ProtocolError(
+                "expected ProtocolError with stderr tail".to_owned(),
+            ));
+        };
+        assert!(
+            msg.contains("simulated videotoolbox init failure"),
+            "missing stderr tail in error: {msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&script_dir);
+        Ok(())
     }
 }

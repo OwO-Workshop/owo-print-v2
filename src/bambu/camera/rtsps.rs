@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout};
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
@@ -32,6 +32,10 @@ pub use super::rtp::{H264RtpDepacketizer, HevcRtpDepacketizer};
 pub use super::sdp::{RtspsSdpInfo, RtspsVideoCodec, parse_sdp_video_track};
 
 pub const RTSPS_STREAM_PATH: &str = "/streaming/live/1";
+pub const DEFAULT_RTSP_KEEPALIVE_SECS: u64 = 25;
+const MIN_RTSP_KEEPALIVE_SECS: u64 = 1;
+const MAX_RTSP_TIMEOUT_SECS: u64 = 3_600;
+const POST_HANDSHAKE_INITIAL_CSEQ: u32 = 10;
 const RTSP_STATUS_OK: u16 = 200;
 pub(super) const RTSP_STATUS_UNAUTHORIZED: u16 = 401;
 const RTSP_MAX_LINE_BYTES: usize = 4096;
@@ -39,6 +43,97 @@ const RTSP_MAX_HEADER_LINES: usize = 64;
 const RTSP_MAX_BODY_BYTES: usize = 64 * 1024;
 const RTSP_MAX_SKIPPED_TEXT_LINES: usize = 64;
 const DEFAULT_RTP_INTERLEAVED_CHANNEL: u8 = 0;
+
+/// Parsed RTSP `Session` header (`Session: <id>;timeout=<secs>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtspSessionInfo {
+    pub session_id: String,
+    pub timeout_secs: Option<u64>,
+}
+
+/// Parses an RTSP `Session` response header into a validated `session_id` and optional
+/// `timeout` duration (in seconds, clamped to `1..=3600`).
+pub fn parse_rtsp_session_header(raw: &str) -> Result<RtspSessionInfo, PrintError> {
+    let mut parts = raw.split(';');
+    let session_id = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            PrintError::ProtocolError("RTSPS SETUP response missing Session header".to_owned())
+        })?
+        .to_owned();
+
+    if session_id
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(PrintError::ProtocolError(
+            "RTSPS SETUP Session header contains invalid control or whitespace characters"
+                .to_owned(),
+        ));
+    }
+
+    let mut timeout_secs: Option<u64> = None;
+    for param in parts {
+        if let Some((key, val)) = param.split_once('=')
+            && key.trim().eq_ignore_ascii_case("timeout")
+            && let Ok(secs) = val.trim().parse::<u64>()
+            && secs >= 1
+        {
+            timeout_secs = Some(secs.min(MAX_RTSP_TIMEOUT_SECS));
+        }
+    }
+
+    Ok(RtspSessionInfo {
+        session_id,
+        timeout_secs,
+    })
+}
+
+/// Computes the periodic RTSP keep-alive interval: half the server's advertised `timeout`
+/// (minimum 1s), or `DEFAULT_RTSP_KEEPALIVE_SECS` (25s) when omitted.
+#[must_use]
+pub fn keepalive_interval(timeout_secs: Option<u64>) -> Duration {
+    match timeout_secs {
+        Some(secs) => {
+            let clamped = secs.min(MAX_RTSP_TIMEOUT_SECS);
+            Duration::from_secs((clamped / 2).max(MIN_RTSP_KEEPALIVE_SECS))
+        }
+        None => Duration::from_secs(DEFAULT_RTSP_KEEPALIVE_SECS),
+    }
+}
+
+/// Formats a post-`PLAY` RTSP session control request (`OPTIONS`, `GET_PARAMETER`, or `TEARDOWN`).
+#[must_use]
+pub fn format_rtsp_session_request(
+    method: &str,
+    uri: &str,
+    cseq: u32,
+    session_id: &str,
+) -> String {
+    format!(
+        "{method} {uri} RTSP/1.0\r\nCSeq: {cseq}\r\nUser-Agent: owo-print\r\nSession: {session_id}\r\n\r\n"
+    )
+}
+
+async fn write_rtsp_session_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    method: &str,
+    uri: &str,
+    cseq: u32,
+    session_id: &str,
+    io_timeout: Duration,
+) -> Result<(), PrintError> {
+    let req = format_rtsp_session_request(method, uri, cseq, session_id);
+    timeout(io_timeout, async {
+        writer.write_all(req.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| PrintError::ProtocolError(format!("RTSPS {method} write timed out")))?
+    .map_err(|err| PrintError::ProtocolError(format!("RTSPS {method} write failed: {err}")))
+}
 
 pub(crate) async fn start_rtsps_stream(
     config: &BambuCameraConfig,
@@ -91,11 +186,14 @@ pub(crate) async fn start_rtsps_stream(
         perform_rtsp_handshake(&mut reader, &stream_url, &access_code, config.io_timeout).await;
     drop(access_code);
 
-    let (sdp_info, rtp_channel) = handshake_res?;
+    let (sdp_info, rtp_channel, session_info) = handshake_res?;
 
     let (tx, rx) = mpsc::channel(config.channel_capacity);
     let max_frame_bytes = config.max_frame_bytes;
     let decoder_mode = config.decoder_mode.clone();
+    let io_timeout = config.io_timeout;
+    let stream_read_timeout = config.stream_read_timeout;
+    let keepalive_period = keepalive_interval(session_info.timeout_secs);
 
     let maybe_decoder =
         spawn_videotoolbox_decoder(&decoder_mode, sdp_info.codec, max_frame_bytes, tx.clone())?;
@@ -111,20 +209,53 @@ pub(crate) async fn start_rtsps_stream(
         let mut depacketizer =
             VideoDepacketizer::new(sdp_info.codec, max_frame_bytes, sdp_info.sprop_nalus);
         let decoder = maybe_decoder;
+        let mut packet_reader = InterleavedPacketReader::new();
+        let mut keepalive_timer =
+            interval_at(Instant::now() + keepalive_period, keepalive_period);
+        keepalive_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut stall_deadline = Instant::now() + stream_read_timeout;
+        let mut cseq = POST_HANDSHAKE_INITIAL_CSEQ;
 
         'stream: loop {
             let next_packet = tokio::select! {
                 biased;
-                () = tx.closed() => break,
-                res = read_interleaved_packet(&mut reader) => res,
+                () = tx.closed() => break 'stream,
+                () = sleep_until(stall_deadline) => {
+                    let _ = tx.send(Err(PrintError::ProtocolError(format!(
+                        "RTSPS camera stream stalled (no packet received for {}ms)",
+                        stream_read_timeout.as_millis()
+                    )))).await;
+                    break 'stream;
+                }
+                _ = keepalive_timer.tick() => {
+                    cseq = cseq.saturating_add(1);
+                    if let Err(err) = write_rtsp_session_request(
+                        reader.get_mut(),
+                        "OPTIONS",
+                        &stream_url,
+                        cseq,
+                        &session_info.session_id,
+                        io_timeout,
+                    )
+                    .await
+                    {
+                        let _ = tx.send(Err(err)).await;
+                        break 'stream;
+                    }
+                    continue 'stream;
+                }
+                res = packet_reader.next_packet(&mut reader) => res,
             };
 
             let (channel, payload) = match next_packet {
-                Ok(Some(pkt)) => pkt,
-                Ok(None) => break,
+                Ok(Some(pkt)) => {
+                    stall_deadline = Instant::now() + stream_read_timeout;
+                    pkt
+                }
+                Ok(None) => break 'stream,
                 Err(err) => {
                     let _ = tx.send(Err(err)).await;
-                    break;
+                    break 'stream;
                 }
             };
 
@@ -136,7 +267,7 @@ pub(crate) async fn start_rtsps_stream(
                 Ok(units) => units,
                 Err(err) => {
                     let _ = tx.send(Err(err)).await;
-                    break;
+                    break 'stream;
                 }
             };
 
@@ -166,6 +297,16 @@ pub(crate) async fn start_rtsps_stream(
         }
 
         drop(decoder);
+        cseq = cseq.saturating_add(1);
+        let _ = write_rtsp_session_request(
+            reader.get_mut(),
+            "TEARDOWN",
+            &stream_url,
+            cseq,
+            &session_info.session_id,
+            Duration::from_secs(CAMERA_SHUTDOWN_TIMEOUT_SECS),
+        )
+        .await;
         let _ = timeout(
             Duration::from_secs(CAMERA_SHUTDOWN_TIMEOUT_SECS),
             reader.get_mut().shutdown(),
@@ -181,7 +322,7 @@ async fn perform_rtsp_handshake(
     stream_url: &str,
     access_code: &AccessCode,
     io_timeout: Duration,
-) -> Result<(RtspsSdpInfo, u8), PrintError> {
+) -> Result<(RtspsSdpInfo, u8, RtspSessionInfo), PrintError> {
     let mut auth = RtspAuthState::new(BAMBU_CAMERA_USERNAME, access_code);
 
     let options_resp = auth
@@ -215,22 +356,10 @@ async fn perform_rtsp_handshake(
         .await?;
     expect_rtsp_ok(&setup_resp, "SETUP")?;
 
-    let session_id = setup_resp
-        .header("session")
-        .map(|raw| raw.split(';').next().unwrap_or(raw).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            PrintError::ProtocolError("RTSPS SETUP response missing Session header".to_owned())
-        })?;
-    if session_id
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(PrintError::ProtocolError(
-            "RTSPS SETUP Session header contains invalid control or whitespace characters"
-                .to_owned(),
-        ));
-    }
+    let raw_session = setup_resp.header("session").ok_or_else(|| {
+        PrintError::ProtocolError("RTSPS SETUP response missing Session header".to_owned())
+    })?;
+    let session_info = parse_rtsp_session_header(raw_session)?;
 
     let rtp_channel = setup_resp
         .header("transport")
@@ -242,13 +371,13 @@ async fn perform_rtsp_handshake(
             reader,
             "PLAY",
             stream_url,
-            &[("Session", &session_id), ("Range", "npt=0.000-")],
+            &[("Session", &session_info.session_id), ("Range", "npt=0.000-")],
             io_timeout,
         )
         .await?;
     expect_rtsp_ok(&play_resp, "PLAY")?;
 
-    Ok((sdp_info, rtp_channel))
+    Ok((sdp_info, rtp_channel, session_info))
 }
 
 pub(super) struct RtspResponse {
@@ -417,50 +546,187 @@ fn parse_interleaved_rtp_channel(transport: &str) -> Option<u8> {
     None
 }
 
-async fn read_interleaved_packet<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-) -> Result<Option<(u8, Vec<u8>)>, PrintError> {
-    let mut skipped_lines = 0usize;
-    loop {
-        let mut first = [0u8; 1];
-        let n = reader.read(&mut first).await.map_err(|err| {
-            PrintError::ProtocolError(format!("RTSPS interleaved read failed: {err}"))
-        })?;
-        if n == 0 {
-            return Ok(None);
-        }
+enum InterleavedReadState {
+    Idle,
+    Header {
+        buf: [u8; 3],
+        pos: usize,
+    },
+    Payload {
+        channel: u8,
+        buf: Vec<u8>,
+        pos: usize,
+    },
+    SkippingTextLine {
+        bytes_read: usize,
+    },
+}
 
-        if first[0] == b'$' {
-            let mut hdr = [0u8; 3];
-            reader.read_exact(&mut hdr).await.map_err(|err| {
-                PrintError::ProtocolError(format!("truncated RTSPS interleaved header: {err}"))
-            })?;
-            let channel = hdr[0];
-            let payload_len = usize::from(u16::from_be_bytes([hdr[1], hdr[2]]));
-            let mut payload = vec![0u8; payload_len];
-            reader.read_exact(&mut payload).await.map_err(|err| {
-                PrintError::ProtocolError(format!("truncated RTSPS interleaved payload: {err}"))
-            })?;
-            return Ok(Some((channel, payload)));
-        }
+/// Cancel-safe RTSP TCP-interleaved (`$`) packet reader so `tokio::select!` keep-alive ticks
+/// never drop partial packet state.
+struct InterleavedPacketReader {
+    state: InterleavedReadState,
+    skipped_lines: usize,
+}
 
-        skipped_lines += 1;
-        if skipped_lines > RTSP_MAX_SKIPPED_TEXT_LINES {
-            return Err(PrintError::ProtocolError(format!(
-                "RTSPS stream exceeded {RTSP_MAX_SKIPPED_TEXT_LINES} non-interleaved text lines"
-            )));
+impl InterleavedPacketReader {
+    fn new() -> Self {
+        Self {
+            state: InterleavedReadState::Idle,
+            skipped_lines: 0,
         }
+    }
 
-        let mut discard = Vec::new();
-        let skipped = reader
-            .take(RTSP_MAX_LINE_BYTES as u64)
-            .read_until(b'\n', &mut discard)
-            .await
-            .map_err(|err| {
-                PrintError::ProtocolError(format!("RTSPS interleaved text skip failed: {err}"))
-            })?;
-        if skipped == 0 {
-            return Ok(None);
+    async fn next_packet<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut BufReader<R>,
+    ) -> Result<Option<(u8, Vec<u8>)>, PrintError> {
+        loop {
+            match &mut self.state {
+                InterleavedReadState::Idle => {
+                    let mut first = [0u8; 1];
+                    let n = reader.read(&mut first).await.map_err(|err| {
+                        PrintError::ProtocolError(format!("RTSPS interleaved read failed: {err}"))
+                    })?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    if first[0] == b'$' {
+                        self.state = InterleavedReadState::Header {
+                            buf: [0u8; 3],
+                            pos: 0,
+                        };
+                    } else {
+                        self.skipped_lines += 1;
+                        if self.skipped_lines > RTSP_MAX_SKIPPED_TEXT_LINES {
+                            return Err(PrintError::ProtocolError(format!(
+                                "RTSPS stream exceeded {RTSP_MAX_SKIPPED_TEXT_LINES} non-interleaved text lines"
+                            )));
+                        }
+                        if first[0] != b'\n' {
+                            self.state = InterleavedReadState::SkippingTextLine { bytes_read: 1 };
+                        }
+                    }
+                }
+                InterleavedReadState::Header { buf, pos } => {
+                    let n = reader.read(&mut buf[*pos..]).await.map_err(|err| {
+                        PrintError::ProtocolError(format!(
+                            "truncated RTSPS interleaved header: {err}"
+                        ))
+                    })?;
+                    if n == 0 {
+                        return Err(PrintError::ProtocolError(
+                            "truncated RTSPS interleaved header: unexpected EOF".to_owned(),
+                        ));
+                    }
+                    *pos += n;
+                    if *pos == 3 {
+                        let channel = buf[0];
+                        let payload_len = usize::from(u16::from_be_bytes([buf[1], buf[2]]));
+                        if payload_len == 0 {
+                            self.state = InterleavedReadState::Idle;
+                            self.skipped_lines = 0;
+                            return Ok(Some((channel, Vec::new())));
+                        }
+                        self.state = InterleavedReadState::Payload {
+                            channel,
+                            buf: vec![0u8; payload_len],
+                            pos: 0,
+                        };
+                    }
+                }
+                InterleavedReadState::Payload { channel, buf, pos } => {
+                    let n = reader.read(&mut buf[*pos..]).await.map_err(|err| {
+                        PrintError::ProtocolError(format!(
+                            "truncated RTSPS interleaved payload: {err}"
+                        ))
+                    })?;
+                    if n == 0 {
+                        return Err(PrintError::ProtocolError(
+                            "truncated RTSPS interleaved payload: unexpected EOF".to_owned(),
+                        ));
+                    }
+                    *pos += n;
+                    if *pos == buf.len() {
+                        let ch = *channel;
+                        let payload = std::mem::take(buf);
+                        self.state = InterleavedReadState::Idle;
+                        self.skipped_lines = 0;
+                        return Ok(Some((ch, payload)));
+                    }
+                }
+                InterleavedReadState::SkippingTextLine { bytes_read } => {
+                    let mut byte = [0u8; 1];
+                    let n = reader.read(&mut byte).await.map_err(|err| {
+                        PrintError::ProtocolError(format!(
+                            "RTSPS interleaved text skip failed: {err}"
+                        ))
+                    })?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    *bytes_read += 1;
+                    if byte[0] == b'\n' || *bytes_read >= RTSP_MAX_LINE_BYTES {
+                        self.state = InterleavedReadState::Idle;
+                    }
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rtsp_session_header_extracts_id_and_timeout() -> Result<(), PrintError> {
+        let with_timeout = parse_rtsp_session_header("A1B2C3D4;timeout=60")?;
+        assert_eq!(with_timeout.session_id, "A1B2C3D4");
+        assert_eq!(with_timeout.timeout_secs, Some(60));
+        assert_eq!(
+            keepalive_interval(with_timeout.timeout_secs),
+            Duration::from_secs(30)
+        );
+
+        let mixed_case = parse_rtsp_session_header("sess_99 ; Timeout = 10 ; foo=bar")?;
+        assert_eq!(mixed_case.session_id, "sess_99");
+        assert_eq!(mixed_case.timeout_secs, Some(10));
+        assert_eq!(
+            keepalive_interval(mixed_case.timeout_secs),
+            Duration::from_secs(5)
+        );
+
+        let no_timeout = parse_rtsp_session_header("plain-session")?;
+        assert_eq!(no_timeout.session_id, "plain-session");
+        assert_eq!(no_timeout.timeout_secs, None);
+        assert_eq!(
+            keepalive_interval(no_timeout.timeout_secs),
+            Duration::from_secs(DEFAULT_RTSP_KEEPALIVE_SECS)
+        );
+
+        let tiny = parse_rtsp_session_header("tiny;timeout=1")?;
+        assert_eq!(keepalive_interval(tiny.timeout_secs), Duration::from_secs(1));
+
+        assert!(parse_rtsp_session_header("").is_err());
+        assert!(parse_rtsp_session_header("bad\r\nid;timeout=30").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn format_rtsp_session_request_formats_keepalive_and_teardown() {
+        let req = format_rtsp_session_request(
+            "TEARDOWN",
+            "rtsps://192.168.1.50:322/streaming/live/1",
+            12,
+            "SESS1234",
+        );
+        assert_eq!(
+            req,
+            "TEARDOWN rtsps://192.168.1.50:322/streaming/live/1 RTSP/1.0\r\n\
+             CSeq: 12\r\n\
+             User-Agent: owo-print\r\n\
+             Session: SESS1234\r\n\r\n"
+        );
     }
 }
