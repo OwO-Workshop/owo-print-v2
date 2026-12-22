@@ -15,6 +15,8 @@ const LED_DEFAULT_ON_TIME_MS: u32 = 500;
 const LED_DEFAULT_OFF_TIME_MS: u32 = 500;
 const LED_DEFAULT_LOOP_TIMES: u32 = 1;
 const LED_DEFAULT_INTERVAL_TIME_MS: u32 = 1000;
+const PROJECT_FILE_LOCAL_ID: &str = "0";
+const PROJECT_FILE_LOCAL_MD5: &str = "";
 const MAX_LEGACY_AMS_ID: i32 = 62;
 const MAX_LEGACY_FLAT_INDEX: i32 =
     MAX_LEGACY_AMS_ID * (AMS_SLOTS_PER_UNIT as i32) + (AMS_SLOTS_PER_UNIT as i32 - 1);
@@ -181,7 +183,7 @@ fn build_project_file_json(
     }
 
     let url = format_project_url(&req.file);
-    let subtask_name = extract_subtask_name(&req.file)?;
+    let file_name = extract_subtask_name(&req.file)?;
 
     let mut print_obj = Map::new();
     print_obj.insert("sequence_id".to_owned(), Value::String(seq.to_owned()));
@@ -189,12 +191,33 @@ fn build_project_file_json(
         "command".to_owned(),
         Value::String("project_file".to_owned()),
     );
+    print_obj.insert("file".to_owned(), Value::String(file_name.clone()));
     print_obj.insert("url".to_owned(), Value::String(url));
     print_obj.insert(
         "param".to_owned(),
         Value::String(format!("Metadata/plate_{}.gcode", req.plate_index)),
     );
-    print_obj.insert("subtask_name".to_owned(), Value::String(subtask_name));
+    print_obj.insert(
+        "profile_id".to_owned(),
+        Value::String(PROJECT_FILE_LOCAL_ID.to_owned()),
+    );
+    print_obj.insert(
+        "project_id".to_owned(),
+        Value::String(PROJECT_FILE_LOCAL_ID.to_owned()),
+    );
+    print_obj.insert(
+        "subtask_id".to_owned(),
+        Value::String(PROJECT_FILE_LOCAL_ID.to_owned()),
+    );
+    print_obj.insert(
+        "task_id".to_owned(),
+        Value::String(PROJECT_FILE_LOCAL_ID.to_owned()),
+    );
+    print_obj.insert("subtask_name".to_owned(), Value::String(file_name));
+    print_obj.insert(
+        "md5".to_owned(),
+        Value::String(PROJECT_FILE_LOCAL_MD5.to_owned()),
+    );
     print_obj.insert("use_ams".to_owned(), Value::Bool(req.use_ams));
 
     if let Some(ref mapping) = req.ams_mapping {
@@ -208,7 +231,7 @@ fn build_project_file_json(
         }
     }
 
-    print_obj.insert("bed_leveling".to_owned(), Value::Bool(req.bed_leveling));
+    print_obj.insert("bed_levelling".to_owned(), Value::Bool(req.bed_leveling));
     print_obj.insert("flow_cali".to_owned(), Value::Bool(req.flow_calibration));
     print_obj.insert(
         "vibration_cali".to_owned(),
@@ -317,10 +340,8 @@ fn format_project_url(file: &str) -> String {
         file.to_owned()
     } else if let Some(stripped) = file.strip_prefix('/') {
         format!("ftp:///{stripped}")
-    } else if file.starts_with("cache/") {
-        format!("ftp:///{file}")
     } else {
-        format!("ftp:///cache/{file}")
+        format!("ftp:///{file}")
     }
 }
 

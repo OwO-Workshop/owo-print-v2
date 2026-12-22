@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::bambu::mqtt::commands::build_command_bytes;
-use crate::bambu::mqtt::schema::{ReportOutcome, apply_report_patch};
+use crate::bambu::mqtt::schema::{ReportOutcome, apply_report_patch, is_ack_success};
 use crate::bambu::mqtt::{
     BAMBU_MQTT_USERNAME, INITIAL_RECONNECT_BACKOFF_MS, MAX_RECONNECT_BACKOFF_MS,
     MQTT_KEEP_ALIVE_SECS, MQTT_MAX_PACKET_BYTES, report_topic, request_topic,
@@ -29,6 +29,7 @@ use crate::core::{
 
 const MQTT_CHANNEL_CAPACITY: usize = 32;
 const INITIAL_CONNECT_TIMEOUT_SECS: u64 = 10;
+const INITIAL_STATUS_TIMEOUT_MS: u64 = 5_000;
 const MAX_MQTT_KEEP_ALIVE_SECS: u64 = u16::MAX as u64;
 
 static CLIENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -38,7 +39,66 @@ static CLIENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum MqttSessionError {
     DeveloperModeRequired(String),
     TlsPinMismatch { expected: String, actual: String },
+    CommandFailed {
+        command: Option<String>,
+        sequence_id: Option<String>,
+        result: String,
+        reason: Option<String>,
+    },
     ProtocolError(String),
+}
+
+impl MqttSessionError {
+    #[must_use]
+    pub fn to_print_error(&self) -> PrintError {
+        match self {
+            Self::DeveloperModeRequired(msg) => PrintError::DeveloperModeRequired(msg.clone()),
+            Self::TlsPinMismatch { expected, actual } => PrintError::TlsPinMismatch {
+                expected: expected.clone(),
+                actual: actual.clone(),
+            },
+            Self::CommandFailed { .. } => PrintError::ProtocolError(self.to_string()),
+            Self::ProtocolError(msg) => PrintError::ProtocolError(msg.clone()),
+        }
+    }
+}
+
+impl fmt::Display for MqttSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeveloperModeRequired(msg) => f.write_str(msg),
+            Self::TlsPinMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "TLS certificate pin mismatch (expected {expected}, got {actual})"
+                )
+            }
+            Self::CommandFailed {
+                command,
+                sequence_id,
+                result,
+                reason,
+            } => {
+                let cmd = command.as_deref().unwrap_or("unknown");
+                let seq = sequence_id.as_deref().unwrap_or("unknown");
+                match reason.as_deref() {
+                    Some(detail) => {
+                        write!(
+                            f,
+                            "MQTT command '{cmd}' (sequence_id={seq}) rejected with result '{result}': {detail}"
+                        )
+                    }
+                    None => {
+                        write!(
+                            f,
+                            "MQTT command '{cmd}' (sequence_id={seq}) rejected with result '{result}'"
+                        )
+                    }
+                }
+            }
+            Self::ProtocolError(msg) => f.write_str(msg),
+        }
+    }
 }
 
 /// Validated configuration for `BambuMqttClient`.
@@ -51,6 +111,7 @@ pub struct BambuMqttConfig {
     pub keep_alive_secs: u64,
     pub initial_reconnect_backoff_ms: u64,
     pub max_reconnect_backoff_ms: u64,
+    pub initial_status_timeout_ms: u64,
 }
 
 impl BambuMqttConfig {
@@ -68,6 +129,7 @@ impl BambuMqttConfig {
             keep_alive_secs: MQTT_KEEP_ALIVE_SECS,
             initial_reconnect_backoff_ms: INITIAL_RECONNECT_BACKOFF_MS,
             max_reconnect_backoff_ms: MAX_RECONNECT_BACKOFF_MS,
+            initial_status_timeout_ms: INITIAL_STATUS_TIMEOUT_MS,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -94,6 +156,11 @@ impl BambuMqttConfig {
                 "max_reconnect_backoff_ms ({}) must be >= initial_reconnect_backoff_ms ({})",
                 self.max_reconnect_backoff_ms, self.initial_reconnect_backoff_ms
             )));
+        }
+        if self.initial_status_timeout_ms == 0 {
+            return Err(PrintError::ConfigError(
+                "initial_status_timeout_ms must be >= 1".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -167,6 +234,16 @@ impl BambuMqttClient {
         let _lifecycle = self.lifecycle_lock.lock().await;
 
         if self.has_live_session()? {
+            if self.telemetry_tx.borrow().is_none() {
+                let mut telemetry_rx = self.telemetry_tx.subscribe();
+                let mut error_rx = self.error_tx.subscribe();
+                let _ = await_initial_telemetry(
+                    &mut telemetry_rx,
+                    &mut error_rx,
+                    Duration::from_millis(self.config.initial_status_timeout_ms),
+                )
+                .await?;
+            }
             return Ok(());
         }
 
@@ -176,6 +253,7 @@ impl BambuMqttClient {
             })?;
             let _ = guard.take();
         }
+        self.telemetry_tx.send_replace(None);
         self.error_tx.send_replace(None);
 
         let access_code = self
@@ -240,6 +318,9 @@ impl BambuMqttClient {
         )
         .await?;
 
+        let mut telemetry_rx = self.telemetry_tx.subscribe();
+        let mut error_rx = self.error_tx.subscribe();
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = spawn_event_loop(EventLoopContext {
             eventloop,
@@ -256,15 +337,30 @@ impl BambuMqttClient {
             max_backoff_ms: self.config.max_reconnect_backoff_ms,
         });
 
-        let mut guard = self.session.lock().map_err(|_| {
-            PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
-        })?;
-        *guard = Some(ActiveSession {
+        let session = ActiveSession {
             client,
             verifier,
             shutdown_tx,
             task,
-        });
+        };
+
+        if let Err(err) = await_initial_telemetry(
+            &mut telemetry_rx,
+            &mut error_rx,
+            Duration::from_millis(self.config.initial_status_timeout_ms),
+        )
+        .await
+        {
+            let _ = session.client.try_disconnect();
+            drop(session);
+            self.telemetry_tx.send_replace(None);
+            return Err(err);
+        }
+
+        let mut guard = self.session.lock().map_err(|_| {
+            PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
+        })?;
+        *guard = Some(session);
 
         Ok(())
     }
@@ -308,18 +404,43 @@ impl BambuMqttClient {
             .and_then(|s| s.verifier.captured_fingerprint_hex())
     }
 
+    pub async fn wait_for_initial_telemetry(
+        &self,
+        max_wait: Duration,
+    ) -> Result<PrinterTelemetry, PrintError> {
+        if !self.has_live_session()? {
+            if let Some(err) = self.error_tx.borrow().clone() {
+                return Err(err.to_print_error());
+            }
+            return Err(PrintError::ProtocolError(
+                "MQTT client is not connected".to_owned(),
+            ));
+        }
+        let mut telemetry_rx = self.telemetry_tx.subscribe();
+        let mut error_rx = self.error_tx.subscribe();
+        await_initial_telemetry(&mut telemetry_rx, &mut error_rx, max_wait).await
+    }
+
     pub async fn send_command(&self, cmd: PrinterCommand) -> Result<(), PrintError> {
         let client = {
             let guard = self.session.lock().map_err(|_| {
                 PrintError::ProtocolError("MQTT client session lock poisoned".to_owned())
             })?;
-            guard
+            match guard
                 .as_ref()
                 .filter(|s| !s.task.is_finished())
                 .map(|s| s.client.clone())
-                .ok_or_else(|| {
-                    PrintError::ProtocolError("MQTT client is not connected".to_owned())
-                })?
+            {
+                Some(client) => client,
+                None => {
+                    if let Some(err) = self.error_tx.borrow().clone() {
+                        return Err(err.to_print_error());
+                    }
+                    return Err(PrintError::ProtocolError(
+                        "MQTT client is not connected".to_owned(),
+                    ));
+                }
+            }
         };
 
         let current_telemetry = self.telemetry_tx.borrow().clone();
@@ -494,7 +615,22 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
                             updated.stamp_received();
                             ctx.telemetry_tx.send_replace(Some(*updated));
                         }
-                        Ok(ReportOutcome::CommandAck { .. } | ReportOutcome::Ignored) => {}
+                        Ok(ReportOutcome::CommandAck {
+                            command,
+                            sequence_id,
+                            result,
+                            reason,
+                        }) => {
+                            if !is_ack_success(&result) {
+                                ctx.error_tx.send_replace(Some(MqttSessionError::CommandFailed {
+                                    command,
+                                    sequence_id,
+                                    result,
+                                    reason,
+                                }));
+                            }
+                        }
+                        Ok(ReportOutcome::Ignored) => {}
                         Err(PrintError::DeveloperModeRequired(msg)) => {
                             ctx.error_tx
                                 .send_replace(Some(MqttSessionError::DeveloperModeRequired(msg)));
@@ -539,6 +675,65 @@ fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
             }
         }
     })
+}
+
+async fn await_initial_telemetry(
+    telemetry_rx: &mut watch::Receiver<Option<PrinterTelemetry>>,
+    error_rx: &mut watch::Receiver<Option<MqttSessionError>>,
+    max_wait: Duration,
+) -> Result<PrinterTelemetry, PrintError> {
+    if let Some(telemetry) = telemetry_rx.borrow().clone() {
+        return Ok(telemetry);
+    }
+    if let Some(err) = error_rx.borrow().clone()
+        && is_initial_status_fatal(&err)
+    {
+        return Err(err.to_print_error());
+    }
+
+    let wait_future = async {
+        loop {
+            tokio::select! {
+                res = telemetry_rx.changed() => {
+                    if res.is_err() {
+                        return Err(PrintError::ProtocolError(
+                            "MQTT telemetry channel closed before initial push_status".to_owned(),
+                        ));
+                    }
+                    if let Some(telemetry) = telemetry_rx.borrow().clone() {
+                        return Ok(telemetry);
+                    }
+                }
+                res = error_rx.changed() => {
+                    if res.is_err() {
+                        return Err(PrintError::ProtocolError(
+                            "MQTT error channel closed before initial push_status".to_owned(),
+                        ));
+                    }
+                    if let Some(err) = error_rx.borrow().clone()
+                        && is_initial_status_fatal(&err)
+                    {
+                        return Err(err.to_print_error());
+                    }
+                }
+            }
+        }
+    };
+
+    timeout(max_wait, wait_future).await.map_err(|_| {
+        PrintError::ProtocolError(
+            "timed out waiting for initial push_status telemetry after MQTT connect".to_owned(),
+        )
+    })?
+}
+
+fn is_initial_status_fatal(err: &MqttSessionError) -> bool {
+    matches!(
+        err,
+        MqttSessionError::DeveloperModeRequired(_)
+            | MqttSessionError::TlsPinMismatch { .. }
+            | MqttSessionError::CommandFailed { .. }
+    )
 }
 
 fn next_sequence_id(counter: &AtomicU64) -> u64 {
