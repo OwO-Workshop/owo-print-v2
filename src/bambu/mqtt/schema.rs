@@ -26,6 +26,8 @@ const HMS_SEVERITY_FATAL: u64 = 1;
 const HMS_SEVERITY_SERIOUS: u64 = 2;
 const HMS_SEVERITY_COMMON: u64 = 3;
 const HMS_SEVERITY_INFO: u64 = 4;
+const EXTRUDER_STATE_NIBBLE_MASK: u64 = 0x0F;
+const EXTRUDER_STATE_ACTIVE_SHIFT: u32 = 4;
 
 const DEVELOPER_MODE_REQUIRED_MSG: &str = "printer rejected LAN MQTT command (ACS / HMS 0500-0500-0001-0007): enable both LAN Only Mode and Developer Mode on the printer touchscreen (Settings -> Network -> LAN Only Mode -> Developer Mode)";
 
@@ -39,6 +41,21 @@ pub enum ReportOutcome {
         reason: Option<String>,
     },
     Ignored,
+}
+
+impl ReportOutcome {
+    /// Returns `true` when this outcome is a `CommandAck` whose `result` is not a success status.
+    #[must_use]
+    pub fn is_failed_ack(&self) -> bool {
+        matches!(self, Self::CommandAck { result, .. } if !is_ack_success(result))
+    }
+}
+
+/// Returns `true` when a Bambu MQTT command ACK `result` indicates success (`"SUCCESS"` / `"OK"`).
+#[must_use]
+pub fn is_ack_success(result: &str) -> bool {
+    let trimmed = result.trim();
+    trimmed.eq_ignore_ascii_case("success") || trimmed.eq_ignore_ascii_case("ok")
 }
 
 #[must_use]
@@ -176,8 +193,15 @@ fn parse_command_ack(section: &Map<String, Value>) -> Option<ReportOutcome> {
     let sequence_id = section.get("sequence_id").and_then(parse_string_or_num);
     let reason = ["reason", "err_msg", "message", "msg"]
         .iter()
-        .find_map(|key| section.get(*key).and_then(Value::as_str))
-        .map(str::to_owned);
+        .find_map(|key| section.get(*key).and_then(parse_string_or_num))
+        .or_else(|| {
+            ["err_code", "return_code"].iter().find_map(|key| {
+                section
+                    .get(*key)
+                    .and_then(parse_string_or_num)
+                    .map(|code| format!("{key}={code}"))
+            })
+        });
 
     Some(ReportOutcome::CommandAck {
         command,
@@ -287,15 +311,21 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
 
     let mut explicit_active_extruder = print.get("active_extruder").and_then(parse_uint::<u8>);
     if explicit_active_extruder.is_none()
-        && let Some(device_active) = print
+        && let Some(extruder) = print
             .get("device")
             .and_then(Value::as_object)
             .and_then(|d| d.get("extruder"))
             .and_then(Value::as_object)
-            .and_then(|e| e.get("active_extruder"))
-            .and_then(parse_uint::<u8>)
     {
-        explicit_active_extruder = Some(device_active);
+        explicit_active_extruder = extruder
+            .get("active_extruder")
+            .and_then(parse_uint::<u8>)
+            .or_else(|| {
+                extruder
+                    .get("state")
+                    .and_then(parse_uint::<u64>)
+                    .and_then(decode_extruder_state_active)
+            });
     }
     if let Some(active) = explicit_active_extruder {
         state.active_extruder = Some(active);
@@ -373,6 +403,19 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
                 state.spaghetti_detected = false;
             }
         }
+    }
+}
+
+/// Decodes H2D/H2C `device.extruder.state` bitmask: bits 0..=3 hold `total_extder_count`
+/// and bits 4..=7 hold `current_extder_id`.
+fn decode_extruder_state_active(state_bits: u64) -> Option<u8> {
+    let total_count = (state_bits & EXTRUDER_STATE_NIBBLE_MASK) as u8;
+    let current_id =
+        ((state_bits >> EXTRUDER_STATE_ACTIVE_SHIFT) & EXTRUDER_STATE_NIBBLE_MASK) as u8;
+    if total_count > 0 && current_id < total_count {
+        Some(current_id)
+    } else {
+        None
     }
 }
 

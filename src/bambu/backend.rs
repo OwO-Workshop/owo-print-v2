@@ -13,7 +13,7 @@ use crate::bambu::camera::{
     resolve_camera_protocol,
 };
 use crate::bambu::ftps::{BambuFtpsConfig, BambuFtpsUploader};
-use crate::bambu::mqtt::client::{BambuMqttClient, BambuMqttConfig};
+use crate::bambu::mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};
 use crate::core::{
     AccessCode, CameraFrameStream, CameraProtocol, CredentialStore, LanGuard, PrintError,
     PrinterBackend, PrinterBackendKind, PrinterCommand, PrinterProfile, PrinterTelemetry,
@@ -89,6 +89,13 @@ impl BambuLanBackend {
             )?,
             credentials,
         )
+    }
+
+    /// Returns a watch receiver for asynchronous MQTT session errors, including failed
+    /// `CommandAck` replies, ACS Developer Mode rejections, and TLS pin mismatches.
+    #[must_use]
+    pub fn error_receiver(&self) -> watch::Receiver<Option<MqttSessionError>> {
+        self.mqtt.error_receiver()
     }
 }
 

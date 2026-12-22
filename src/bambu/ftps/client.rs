@@ -448,10 +448,11 @@ async fn surface_control_rejection_or(
 fn build_ftps_tls_config(
     verifier: Arc<PinnedLanCertVerifier>,
 ) -> Result<Arc<ClientConfig>, PrintError> {
+    // Pin TLS 1.2 because Bambu's embedded vsftpd checks synchronous TLS 1.2 session reuse.
     let mut config = ClientConfig::builder_with_provider(lan_crypto_provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS12])
         .map_err(|err| {
-            PrintError::ProtocolError(format!("failed to configure FTPS TLS versions: {err}"))
+            PrintError::ProtocolError(format!("failed to configure FTPS TLS 1.2: {err}"))
         })?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -636,12 +637,27 @@ async fn stream_file_to_data_socket(
         )));
     }
 
-    timeout(io_timeout, async {
-        data_tls.flush().await?;
-        data_tls.shutdown().await
-    })
-    .await
-    .map_err(|_| PrintError::ProtocolError("FTPS data shutdown timed out".to_owned()))??;
+    timeout(io_timeout, data_tls.flush())
+        .await
+        .map_err(|_| PrintError::ProtocolError("FTPS data flush timed out".to_owned()))??;
+
+    // Embedded vsftpd may close the data TCP socket without a TLS close_notify before sending 226.
+    match timeout(io_timeout, data_tls.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => {
+            return Err(PrintError::ProtocolError(
+                "FTPS data shutdown timed out".to_owned(),
+            ));
+        }
+    }
 
     let digest = hasher.finalize();
     Ok((bytes_sent, encode_hex_lower(&digest)))
