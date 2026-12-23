@@ -17,14 +17,17 @@ use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use decoder::{FFMPEG_STDERR_TAIL_MAX_BYTES, StderrTailBuffer};
 pub use legacy_6000::{
     JPEG_EOI, JPEG_SOI, LEGACY_AUTH_COMMAND, LEGACY_AUTH_MAGIC, LEGACY_AUTH_PACKET_LEN,
     LEGACY_FRAME_HEADER_LEN, LegacyAuthPacket, LegacyFrameHeader, MIN_JPEG_BYTES,
     build_legacy_auth_packet, parse_legacy_frame_header, read_legacy_frame, validate_jpeg_frame,
 };
 pub use rtsps::{
-    H264RtpDepacketizer, HevcRtpDepacketizer, JpegStreamExtractor, RTSPS_STREAM_PATH, RtspsSdpInfo,
-    RtspsVideoCodec, build_ffmpeg_videotoolbox_args, build_ffmpeg_videotoolbox_rgba_args,
+    DEFAULT_RTSP_KEEPALIVE_SECS, H264RtpDepacketizer, HevcRtpDepacketizer, JpegStreamExtractor,
+    RTSPS_STREAM_PATH, RtspSessionInfo, RtspsSdpInfo, RtspsVideoCodec,
+    build_ffmpeg_videotoolbox_args, build_ffmpeg_videotoolbox_rgba_args,
+    format_rtsp_session_request, keepalive_interval, parse_rtsp_session_header,
     parse_sdp_video_track,
 };
 
@@ -39,9 +42,12 @@ pub const BAMBU_RTSPS_PORT: u16 = 322;
 pub const BAMBU_LEGACY_CAMERA_PORT: u16 = 6000;
 pub const BAMBU_CAMERA_USERNAME: &str = "bblp";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_SHM_CAMERA_WIDTH: u32 = 1280;
+pub const DEFAULT_SHM_CAMERA_HEIGHT: u32 = 720;
 pub const DEFAULT_CAMERA_CHANNEL_CAPACITY: usize = 4;
 const MAX_CAMERA_CHANNEL_CAPACITY: usize = 32;
 const CAMERA_IO_TIMEOUT_SECS: u64 = 10;
+const CAMERA_STREAM_READ_TIMEOUT_SECS: u64 = 15;
 pub(crate) const CAMERA_SHUTDOWN_TIMEOUT_SECS: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +112,7 @@ pub struct BambuCameraConfig {
     pub max_frame_bytes: usize,
     pub channel_capacity: usize,
     pub io_timeout: Duration,
+    pub stream_read_timeout: Duration,
     pub decoder_mode: RtspsDecoderMode,
 }
 
@@ -126,6 +133,7 @@ impl BambuCameraConfig {
             max_frame_bytes: MAX_FRAME_BYTES,
             channel_capacity: DEFAULT_CAMERA_CHANNEL_CAPACITY,
             io_timeout: Duration::from_secs(CAMERA_IO_TIMEOUT_SECS),
+            stream_read_timeout: Duration::from_secs(CAMERA_STREAM_READ_TIMEOUT_SECS),
             decoder_mode: RtspsDecoderMode::AutoVideoToolbox,
         };
         cfg.validate()?;
@@ -171,47 +179,64 @@ impl BambuCameraConfig {
                 "camera io_timeout must be non-zero".to_owned(),
             ));
         }
+        if self.stream_read_timeout.is_zero() {
+            return Err(PrintError::ConfigError(
+                "camera stream_read_timeout must be non-zero".to_owned(),
+            ));
+        }
         match self.decoder_mode {
             RtspsDecoderMode::CustomBinary(ref path) => {
-                if path.as_os_str().is_empty() {
-                    return Err(PrintError::ConfigError(
-                        "camera decoder CustomBinary path must not be empty".to_owned(),
-                    ));
-                }
-                if path
-                    .components()
-                    .any(|component| matches!(component, Component::ParentDir))
-                {
-                    return Err(PrintError::ConfigError(
-                        "camera decoder CustomBinary path must not contain parent traversal ('..')"
-                            .to_owned(),
-                    ));
-                }
+                validate_custom_decoder_path(path)?;
             }
             RtspsDecoderMode::AutoVideoToolboxRgba { width, height } => {
-                if width == 0 || height == 0 {
-                    return Err(PrintError::ConfigError(
-                        "camera RGBA decoder dimensions must be non-zero".to_owned(),
-                    ));
-                }
-                let frame_bytes = usize::try_from(width)
-                    .ok()
-                    .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-                    .and_then(|px| px.checked_mul(4))
-                    .ok_or_else(|| {
-                        PrintError::ConfigError("camera RGBA frame size overflows usize".to_owned())
-                    })?;
-                if frame_bytes > self.max_frame_bytes {
-                    return Err(PrintError::ConfigError(format!(
-                        "camera RGBA frame size ({frame_bytes} bytes) exceeds max_frame_bytes ({})",
-                        self.max_frame_bytes
-                    )));
-                }
+                let _ = checked_rgba_frame_len(width, height, self.max_frame_bytes)?;
             }
             RtspsDecoderMode::AutoVideoToolbox | RtspsDecoderMode::RawAnnexB => {}
         }
         Ok(())
     }
+}
+
+fn validate_custom_decoder_path(path: &std::path::Path) -> Result<(), PrintError> {
+    if path.as_os_str().is_empty() {
+        return Err(PrintError::ConfigError(
+            "camera decoder CustomBinary path must not be empty".to_owned(),
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(PrintError::ConfigError(
+            "camera decoder CustomBinary path must not contain parent traversal ('..')".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn checked_rgba_frame_len(
+    width: u32,
+    height: u32,
+    max_frame_bytes: usize,
+) -> Result<usize, PrintError> {
+    if width == 0 || height == 0 {
+        return Err(PrintError::ConfigError(
+            "camera RGBA decoder dimensions must be non-zero".to_owned(),
+        ));
+    }
+    let frame_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            PrintError::ConfigError("camera RGBA frame size overflows usize".to_owned())
+        })?;
+    if frame_bytes > max_frame_bytes {
+        return Err(PrintError::ConfigError(format!(
+            "camera RGBA frame size ({frame_bytes} bytes) exceeds max_frame_bytes ({max_frame_bytes})"
+        )));
+    }
+    Ok(frame_bytes)
 }
 
 pub struct BambuCameraStreamer {
@@ -242,6 +267,11 @@ impl BambuCameraStreamer {
             credentials,
             last_captured_fingerprint: Mutex::new(None),
         })
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &BambuCameraConfig {
+        &self.config
     }
 
     #[must_use]

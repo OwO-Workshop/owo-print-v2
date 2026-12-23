@@ -10,7 +10,8 @@ use tokio::sync::watch;
 
 use crate::bambu::camera::{
     BAMBU_LEGACY_CAMERA_PORT, BAMBU_RTSPS_PORT, BambuCameraConfig, BambuCameraStreamer,
-    resolve_camera_protocol,
+    DEFAULT_SHM_CAMERA_HEIGHT, DEFAULT_SHM_CAMERA_WIDTH, MAX_FRAME_BYTES, ResolvedCameraProtocol,
+    RtspsDecoderMode, resolve_camera_protocol,
 };
 use crate::bambu::ftps::{BambuFtpsConfig, BambuFtpsUploader};
 use crate::bambu::mqtt::client::{BambuMqttClient, BambuMqttConfig, MqttSessionError};
@@ -19,6 +20,7 @@ use crate::core::{
     PrinterBackend, PrinterBackendKind, PrinterCommand, PrinterProfile, PrinterTelemetry,
     ProgressCallback, UploadTarget, UploadedProjectFile,
 };
+use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm};
 
 #[derive(Debug)]
 pub struct BambuLanBackend {
@@ -45,6 +47,17 @@ impl BambuLanBackend {
         profile: &PrinterProfile,
         credentials: Arc<dyn CredentialStore>,
     ) -> Result<Self, PrintError> {
+        Self::from_profile_with_camera_max_bytes(profile, credentials, MAX_FRAME_BYTES)
+    }
+
+    /// Constructs a `BambuLanBackend` from a `PrinterProfile`, configuring RTSPS camera decode
+    /// for `AutoVideoToolboxRgba` (1280x720 RGBA8) and honoring `camera_max_frame_bytes`
+    /// (at least 16 MiB by default so 720p/1080p RGBA8 frames fit).
+    pub fn from_profile_with_camera_max_bytes(
+        profile: &PrinterProfile,
+        credentials: Arc<dyn CredentialStore>,
+        camera_max_frame_bytes: usize,
+    ) -> Result<Self, PrintError> {
         if profile.backend != PrinterBackendKind::BambuLan {
             return Err(PrintError::ConfigError(format!(
                 "printer '{}' is not a bambu-lan printer",
@@ -68,6 +81,22 @@ impl BambuLanBackend {
             }),
             None => credentials,
         };
+        let mut camera_cfg = BambuCameraConfig::new(
+            guard.socket_addr(profile.lan_ip, camera_port)?,
+            profile.serial.clone(),
+            profile.model.clone(),
+            camera_mode,
+            pin.clone(),
+        )?;
+        camera_cfg.max_frame_bytes = camera_max_frame_bytes;
+        if camera_cfg.resolved_protocol() == ResolvedCameraProtocol::Rtsps322 {
+            camera_cfg.decoder_mode = RtspsDecoderMode::AutoVideoToolboxRgba {
+                width: DEFAULT_SHM_CAMERA_WIDTH,
+                height: DEFAULT_SHM_CAMERA_HEIGHT,
+            };
+        }
+        camera_cfg.validate()?;
+
         Self::new(
             BambuMqttConfig::new(
                 guard.socket_addr(profile.lan_ip, profile.mqtt_port)?,
@@ -78,17 +107,24 @@ impl BambuLanBackend {
             BambuFtpsConfig::new(
                 guard.socket_addr(profile.lan_ip, profile.ftps_port)?,
                 profile.serial.clone(),
-                pin.clone(),
-            )?,
-            BambuCameraConfig::new(
-                guard.socket_addr(profile.lan_ip, camera_port)?,
-                profile.serial.clone(),
-                profile.model.clone(),
-                camera_mode,
                 pin,
             )?,
+            camera_cfg,
             credentials,
         )
+    }
+
+    /// Starts an on-demand live camera stream and spawns a background pump writing `OWOR` RGBA8
+    /// frames into `writer` until `cancel` fires or the camera stream ends.
+    pub async fn spawn_shm_camera_pump(
+        &self,
+        writer: Arc<ShmCameraWriter>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<tokio::task::JoinHandle<Result<u64, PrintError>>, PrintError> {
+        let stream = self.start_camera_stream().await?;
+        Ok(tokio::spawn(pump_camera_stream_to_shm(
+            stream, writer, cancel,
+        )))
     }
 
     /// Returns a watch receiver for asynchronous MQTT session errors, including failed
@@ -193,6 +229,25 @@ mod tests {
         let default_ports =
             BambuLanBackend::from_profile(&profile("")?, Arc::new(InMemoryCredentialStore::new()))?;
         assert!(format!("{default_ports:?}").contains("port: 322"));
+        assert_eq!(
+            default_ports.camera.config().decoder_mode,
+            RtspsDecoderMode::AutoVideoToolboxRgba {
+                width: DEFAULT_SHM_CAMERA_WIDTH,
+                height: DEFAULT_SHM_CAMERA_HEIGHT,
+            }
+        );
+        assert!(default_ports.camera.config().max_frame_bytes >= 16 * 1024 * 1024);
+
+        // Legacy :6000 cameras must not be forced into RGBA dimension caps.
+        let legacy_low_cap = BambuLanBackend::from_profile_with_camera_max_bytes(
+            &profile("camera_port = 6000")?,
+            Arc::new(InMemoryCredentialStore::new()),
+            2 * 1024 * 1024,
+        )?;
+        assert_eq!(
+            legacy_low_cap.camera.config().decoder_mode,
+            RtspsDecoderMode::AutoVideoToolbox
+        );
         Ok(())
     }
 }
