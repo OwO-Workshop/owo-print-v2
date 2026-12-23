@@ -32,6 +32,7 @@ use crate::bambu::ftps::{
 use crate::bambu::tls::{PinnedLanCertVerifier, lan_crypto_provider, parse_sha256_hex};
 use crate::bambu::transport::{
     encode_hex_lower, load_access_code, map_handshake_error, read_bounded_utf8_line,
+    spawn_utility_thread,
 };
 use crate::core::{
     CredentialStore, LanSocketAddr, PrintError, ProgressCallback, UploadTarget,
@@ -94,7 +95,7 @@ impl BambuFtpsConfig {
 pub struct BambuFtpsUploader {
     config: BambuFtpsConfig,
     credentials: Arc<dyn CredentialStore>,
-    last_captured_fingerprint: Mutex<Option<String>>,
+    last_captured_fingerprint: Arc<Mutex<Option<String>>>,
 }
 
 impl fmt::Debug for BambuFtpsUploader {
@@ -116,8 +117,16 @@ impl BambuFtpsUploader {
         Ok(Self {
             config,
             credentials,
-            last_captured_fingerprint: Mutex::new(None),
+            last_captured_fingerprint: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn clone_for_worker(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            credentials: Arc::clone(&self.credentials),
+            last_captured_fingerprint: Arc::clone(&self.last_captured_fingerprint),
+        }
     }
 
     #[must_use]
@@ -145,12 +154,15 @@ impl BambuFtpsUploader {
         plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
+        let uploader = self.clone_for_worker();
         let path_owned = local_path.to_path_buf();
-        let std_file = tokio::task::spawn_blocking(move || open_3mf_file(&path_owned))
-            .await
-            .map_err(|err| PrintError::ProtocolError(format!("3MF open task failed: {err}")))??;
-        self.upload_open_3mf(std_file, target, plate_index, on_progress)
-            .await
+        run_on_utility_runtime("owo-ftps-upload", move || async move {
+            let file = open_3mf_file(&path_owned)?;
+            uploader
+                .upload_open_3mf_inline(file, target, plate_index, on_progress)
+                .await
+        })
+        .await
     }
 
     pub async fn upload_open_3mf(
@@ -160,13 +172,24 @@ impl BambuFtpsUploader {
         plate_index: u32,
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
-        let resolved = resolve_upload_paths(&target)?;
-        let (std_file, validated_meta) =
-            tokio::task::spawn_blocking(move || validate_open_3mf_file(file, plate_index))
+        let uploader = self.clone_for_worker();
+        run_on_utility_runtime("owo-ftps-upload", move || async move {
+            uploader
+                .upload_open_3mf_inline(file, target, plate_index, on_progress)
                 .await
-                .map_err(|err| {
-                    PrintError::ProtocolError(format!("3MF validation task failed: {err}"))
-                })??;
+        })
+        .await
+    }
+
+    async fn upload_open_3mf_inline(
+        &self,
+        file: std::fs::File,
+        target: UploadTarget,
+        plate_index: u32,
+        on_progress: ProgressCallback,
+    ) -> Result<UploadedProjectFile, PrintError> {
+        let resolved = resolve_upload_paths(&target)?;
+        let (std_file, validated_meta) = validate_open_3mf_file(file, plate_index)?;
         let async_file = File::from_std(std_file);
 
         let mut session = self.login().await?;
@@ -661,4 +684,69 @@ async fn stream_file_to_data_socket(
 
     let digest = hasher.finalize();
     Ok((bytes_sent, encode_hex_lower(&digest)))
+}
+
+async fn run_on_utility_runtime<T, Fut, F>(name: &str, make_fut: F) -> Result<T, PrintError>
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = Result<T, PrintError>>,
+    F: FnOnce() -> Fut + Send + 'static,
+{
+    let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread_name = name.to_owned();
+    let _handle = spawn_utility_thread(name, move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = res_tx.send(Err(PrintError::ProtocolError(format!(
+                    "failed to build {thread_name} runtime: {err}"
+                ))));
+                return;
+            }
+        };
+
+        let outcome = runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_rx => Err(PrintError::ProtocolError(format!("{thread_name} cancelled"))),
+                res = make_fut() => res,
+            }
+        });
+        let _ = res_tx.send(outcome);
+    })?;
+
+    res_rx
+        .await
+        .map_err(|err| PrintError::ProtocolError(format!("{name} task failed: {err}")))?
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::bambu::transport::current_thread_qos_class;
+
+    #[tokio::test]
+    async fn ftps_utility_runtime_runs_at_qos_class_utility_without_mutating_caller()
+    -> Result<(), PrintError> {
+        let caller_before = current_thread_qos_class().map_err(|rc| {
+            PrintError::ProtocolError(format!("pthread_get_qos_class_np failed: {rc}"))
+        })?;
+        let worker_qos = run_on_utility_runtime("owo-ftps-qos-test", || async {
+            current_thread_qos_class().map_err(|rc| {
+                PrintError::ProtocolError(format!("worker pthread_get_qos_class_np failed: {rc}"))
+            })
+        })
+        .await?;
+        let caller_after = current_thread_qos_class().map_err(|rc| {
+            PrintError::ProtocolError(format!("pthread_get_qos_class_np failed: {rc}"))
+        })?;
+
+        assert_eq!(worker_qos, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+        assert_eq!(caller_before, caller_after);
+        Ok(())
+    }
 }

@@ -37,6 +37,7 @@ use crate::core::{
     CameraFrameStream, CameraProtocol, CredentialStore, LanGuard, LanIp, LanSocketAddr, PrintError,
     PrinterModel, validate_printer_serial,
 };
+use crate::shm_camera::ShmCameraWriter;
 
 pub const BAMBU_RTSPS_PORT: u16 = 322;
 pub const BAMBU_LEGACY_CAMERA_PORT: u16 = 6000;
@@ -288,6 +289,22 @@ impl BambuCameraStreamer {
     }
 
     pub async fn start_stream(&self) -> Result<CameraFrameStream, PrintError> {
+        self.start_stream_with_shm(None).await
+    }
+
+    /// Starts streaming local camera frames, writing decoded RGBA8 frames directly into
+    /// `writer` (reusing a single frame buffer) when RTSPS VideoToolbox RGBA mode is active.
+    pub async fn start_stream_to_shm(
+        &self,
+        writer: Arc<ShmCameraWriter>,
+    ) -> Result<CameraFrameStream, PrintError> {
+        self.start_stream_with_shm(Some(writer)).await
+    }
+
+    async fn start_stream_with_shm(
+        &self,
+        shm_sink: Option<Arc<ShmCameraWriter>>,
+    ) -> Result<CameraFrameStream, PrintError> {
         let access_code = load_access_code(self.credentials.as_ref(), &self.config.serial)?;
 
         let effective_pin = self
@@ -309,7 +326,13 @@ impl BambuCameraStreamer {
                 .await?
             }
             ResolvedCameraProtocol::Rtsps322 => {
-                rtsps::start_rtsps_stream(&self.config, access_code, Arc::clone(&verifier)).await?
+                rtsps::start_rtsps_stream(
+                    &self.config,
+                    access_code,
+                    Arc::clone(&verifier),
+                    shm_sink,
+                )
+                .await?
             }
         };
 

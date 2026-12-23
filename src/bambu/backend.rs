@@ -20,7 +20,7 @@ use crate::core::{
     PrinterBackend, PrinterBackendKind, PrinterCommand, PrinterProfile, PrinterTelemetry,
     ProgressCallback, UploadTarget, UploadedProjectFile,
 };
-use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm};
+use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm_from_seq};
 
 #[derive(Debug)]
 pub struct BambuLanBackend {
@@ -114,6 +114,15 @@ impl BambuLanBackend {
         )
     }
 
+    /// Starts a live camera stream configured to sink decoded RGBA8 frames directly into `writer`
+    /// without per-frame channel buffer allocations.
+    pub async fn start_camera_stream_to_shm(
+        &self,
+        writer: Arc<ShmCameraWriter>,
+    ) -> Result<CameraFrameStream, PrintError> {
+        self.camera.start_stream_to_shm(writer).await
+    }
+
     /// Starts an on-demand live camera stream and spawns a background pump writing `OWOR` RGBA8
     /// frames into `writer` until `cancel` fires or the camera stream ends.
     pub async fn spawn_shm_camera_pump(
@@ -121,9 +130,10 @@ impl BambuLanBackend {
         writer: Arc<ShmCameraWriter>,
         cancel: watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<Result<u64, PrintError>>, PrintError> {
-        let stream = self.start_camera_stream().await?;
-        Ok(tokio::spawn(pump_camera_stream_to_shm(
-            stream, writer, cancel,
+        let start_seq = writer.seq();
+        let stream = self.start_camera_stream_to_shm(Arc::clone(&writer)).await?;
+        Ok(tokio::spawn(pump_camera_stream_to_shm_from_seq(
+            stream, writer, cancel, start_seq,
         )))
     }
 

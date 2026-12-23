@@ -16,6 +16,7 @@ use super::legacy_6000::JPEG_SOI;
 use super::sdp::RtspsVideoCodec;
 use super::{RtspsDecoderMode, checked_rgba_frame_len, current_timestamp_ms};
 use crate::core::{CameraFrame, CameraFrameFormat, PrintError};
+use crate::shm_camera::ShmCameraWriter;
 
 const DECODER_PIPE_QUEUE_CAPACITY: usize = 4;
 const DECODER_STDOUT_CHUNK_BYTES: usize = 16 * 1024;
@@ -377,11 +378,61 @@ fn format_unexpected_decoder_exit(context: &str, stderr_tail: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RgbaFrameSpec {
+    width: u32,
+    height: u32,
+    frame_len: usize,
+}
+
+fn pump_rgba_reader_to_shm<R: Read>(
+    reader: &mut R,
+    spec: RgbaFrameSpec,
+    writer: &ShmCameraWriter,
+    stopping: &AtomicBool,
+    frame_tx: &mpsc::Sender<Result<CameraFrame, PrintError>>,
+) -> Option<String> {
+    let mut frame_buf = vec![0u8; spec.frame_len];
+    let mut logged_write_err = false;
+
+    loop {
+        if stopping.load(Ordering::Acquire) || frame_tx.is_closed() {
+            return None;
+        }
+        match reader.read_exact(&mut frame_buf) {
+            Ok(()) => {
+                if stopping.load(Ordering::Acquire) || frame_tx.is_closed() {
+                    return None;
+                }
+                if let Err(err) = writer.write_frame(
+                    spec.width,
+                    spec.height,
+                    current_timestamp_ms(),
+                    &frame_buf,
+                ) && !logged_write_err
+                {
+                    eprintln!("owo-printd: SHM camera write skipped: {err}");
+                    logged_write_err = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Some("VideoToolbox RGBA decoder exited unexpectedly".to_owned());
+            }
+            Err(err) => {
+                return Some(format!(
+                    "VideoToolbox RGBA decoder stdout read failed: {err}"
+                ));
+            }
+        }
+    }
+}
+
 pub(super) fn spawn_videotoolbox_decoder(
     mode: &RtspsDecoderMode,
     codec: RtspsVideoCodec,
     max_frame_bytes: usize,
     frame_tx: mpsc::Sender<Result<CameraFrame, PrintError>>,
+    shm_sink: Option<Arc<ShmCameraWriter>>,
 ) -> Result<Option<PipedVideoToolboxDecoder>, PrintError> {
     let (binary_path, args, rgba_dims): (&Path, Vec<String>, Option<(u32, u32)>) = match mode {
         RtspsDecoderMode::RawAnnexB => return Ok(None),
@@ -411,13 +462,36 @@ pub(super) fn spawn_videotoolbox_decoder(
     let rgba_spec = match rgba_dims {
         Some((width, height)) => {
             let frame_len = checked_rgba_frame_len(width, height, max_frame_bytes)?;
-            Some((width, height, frame_len))
+            Some(RgbaFrameSpec {
+                width,
+                height,
+                frame_len,
+            })
         }
         None => None,
     };
 
+    spawn_videotoolbox_decoder_process(
+        binary_path,
+        &args,
+        rgba_spec,
+        max_frame_bytes,
+        frame_tx,
+        shm_sink,
+    )
+    .map(Some)
+}
+
+fn spawn_videotoolbox_decoder_process(
+    binary_path: &Path,
+    args: &[String],
+    rgba_spec: Option<RgbaFrameSpec>,
+    max_frame_bytes: usize,
+    frame_tx: mpsc::Sender<Result<CameraFrame, PrintError>>,
+    shm_sink: Option<Arc<ShmCameraWriter>>,
+) -> Result<PipedVideoToolboxDecoder, PrintError> {
     let spawn_res = Command::new(binary_path)
-        .args(&args)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -492,68 +566,85 @@ pub(super) fn spawn_videotoolbox_decoder(
     std::thread::Builder::new()
         .name("owo-rtsps-vt-out".to_owned())
         .spawn(move || {
-            let exit_reason: String = if let Some((width, height, frame_len)) = rgba_spec {
-                loop {
-                    let mut frame_buf = vec![0u8; frame_len];
+            let exit_reason: Option<String> = match (rgba_spec, shm_sink) {
+                (Some(spec), Some(writer)) => pump_rgba_reader_to_shm(
+                    &mut child_stdout,
+                    spec,
+                    &writer,
+                    &stopping,
+                    &frame_tx,
+                ),
+                (Some(spec), None) => loop {
+                    let mut frame_buf = vec![0u8; spec.frame_len];
                     match child_stdout.read_exact(&mut frame_buf) {
                         Ok(()) => {
                             let frame = CameraFrame {
                                 format: CameraFrameFormat::Rgba,
                                 bytes: frame_buf,
                                 timestamp_ms: current_timestamp_ms(),
-                                width: Some(width),
-                                height: Some(height),
+                                width: Some(spec.width),
+                                height: Some(spec.height),
                             };
                             if frame_tx.blocking_send(Ok(frame)).is_err() {
-                                return;
+                                break None;
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                            break "VideoToolbox RGBA decoder exited unexpectedly".to_owned();
+                            break Some(
+                                "VideoToolbox RGBA decoder exited unexpectedly".to_owned(),
+                            );
                         }
                         Err(err) => {
-                            break format!("VideoToolbox RGBA decoder stdout read failed: {err}");
+                            break Some(format!(
+                                "VideoToolbox RGBA decoder stdout read failed: {err}"
+                            ));
                         }
                     }
-                }
-            } else {
-                let mut buf = [0u8; DECODER_STDOUT_CHUNK_BYTES];
-                let mut extractor = JpegStreamExtractor::new(max_frame_bytes);
+                },
+                (None, _) => {
+                    let mut buf = [0u8; DECODER_STDOUT_CHUNK_BYTES];
+                    let mut extractor = JpegStreamExtractor::new(max_frame_bytes);
 
-                loop {
-                    match child_stdout.read(&mut buf) {
-                        Ok(0) => {
-                            break "VideoToolbox decoder exited unexpectedly".to_owned();
-                        }
-                        Ok(n) => match extractor.push_bytes(&buf[..n]) {
-                            Ok(frames) => {
-                                for jpeg_bytes in frames {
-                                    let frame = CameraFrame {
-                                        format: CameraFrameFormat::Jpeg,
-                                        bytes: jpeg_bytes,
-                                        timestamp_ms: current_timestamp_ms(),
-                                        width: None,
-                                        height: None,
-                                    };
-                                    if frame_tx.blocking_send(Ok(frame)).is_err() {
-                                        return;
+                    loop {
+                        match child_stdout.read(&mut buf) {
+                            Ok(0) => {
+                                break Some("VideoToolbox decoder exited unexpectedly".to_owned());
+                            }
+                            Ok(n) => match extractor.push_bytes(&buf[..n]) {
+                                Ok(frames) => {
+                                    for jpeg_bytes in frames {
+                                        let frame = CameraFrame {
+                                            format: CameraFrameFormat::Jpeg,
+                                            bytes: jpeg_bytes,
+                                            timestamp_ms: current_timestamp_ms(),
+                                            width: None,
+                                            height: None,
+                                        };
+                                        if frame_tx.blocking_send(Ok(frame)).is_err() {
+                                            return;
+                                        }
                                     }
                                 }
-                            }
+                                Err(err) => {
+                                    let _ = frame_tx.blocking_send(Err(err));
+                                    return;
+                                }
+                            },
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                             Err(err) => {
-                                let _ = frame_tx.blocking_send(Err(err));
-                                return;
+                                break Some(format!(
+                                    "VideoToolbox decoder stdout read failed: {err}"
+                                ));
                             }
-                        },
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => {
-                            break format!("VideoToolbox decoder stdout read failed: {err}");
                         }
                     }
                 }
             };
 
-            if !stopping.load(Ordering::Acquire) && !frame_tx.is_closed() {
+            if let Some(exit_reason) = exit_reason
+                && !stopping.load(Ordering::Acquire)
+                && !frame_tx.is_closed()
+            {
                 let stderr_tail = stderr_handle.join().unwrap_or_default();
                 let msg = format_unexpected_decoder_exit(&exit_reason, &stderr_tail);
                 eprintln!("owo-printd: {msg}");
@@ -564,10 +655,10 @@ pub(super) fn spawn_videotoolbox_decoder(
             PrintError::ProtocolError(format!("failed spawning decoder stdout thread: {err}"))
         })?;
 
-    Ok(Some(PipedVideoToolboxDecoder {
+    Ok(PipedVideoToolboxDecoder {
         stdin_tx,
         _child_guard: child_guard,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -578,7 +669,7 @@ mod tests {
     fn missing_decoder_binary_is_a_typed_error_with_an_install_hint() {
         let (tx, _rx) = mpsc::channel(1);
         let mode = RtspsDecoderMode::CustomBinary("/nonexistent/owo-print-ffmpeg".into());
-        let res = spawn_videotoolbox_decoder(&mode, RtspsVideoCodec::H264, 1024, tx);
+        let res = spawn_videotoolbox_decoder(&mode, RtspsVideoCodec::H264, 1024, tx, None);
         assert!(
             matches!(&res, Err(PrintError::DecoderMissing(msg)) if msg.contains("brew install ffmpeg"))
         );
@@ -628,7 +719,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(2);
         let mode = RtspsDecoderMode::CustomBinary(script);
-        let _decoder = spawn_videotoolbox_decoder(&mode, RtspsVideoCodec::H264, 1024, tx)?;
+        let _decoder = spawn_videotoolbox_decoder(&mode, RtspsVideoCodec::H264, 1024, tx, None)?;
         let item = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
             .await
             .map_err(|_| PrintError::ProtocolError("timed out waiting for decoder error".to_owned()))?
@@ -644,6 +735,183 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&script_dir);
+        Ok(())
+    }
+
+    struct ReusedBufCheckingReader {
+        frame_len: usize,
+        total_frames: u8,
+        emitted: u8,
+        observed_ptrs: Vec<usize>,
+        saw_previous_contents: bool,
+    }
+
+    impl Read for ReusedBufCheckingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.emitted >= self.total_frames {
+                return Ok(0);
+            }
+            assert_eq!(buf.len(), self.frame_len);
+            if self.emitted > 0 && buf.iter().all(|&b| b == self.emitted) {
+                self.saw_previous_contents = true;
+            }
+            self.observed_ptrs.push(buf.as_ptr() as usize);
+            self.emitted += 1;
+            buf.fill(self.emitted);
+            Ok(self.frame_len)
+        }
+    }
+
+    #[test]
+    fn rgba_shm_sink_reuses_single_buffer_across_all_frames() -> Result<(), PrintError> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-printd-decoder-shm-reuse-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let width = 4u32;
+        let height = 2u32;
+        let frame_len = (width as usize) * (height as usize) * 4;
+        let frame_count = 12u8;
+
+        let writer =
+            ShmCameraWriter::create_in(&dir, crate::shm_camera::OWOR_HEADER_BYTES + frame_len)?;
+        let stopping = AtomicBool::new(false);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut reader = ReusedBufCheckingReader {
+            frame_len,
+            total_frames: frame_count,
+            emitted: 0,
+            observed_ptrs: Vec::with_capacity(usize::from(frame_count)),
+            saw_previous_contents: false,
+        };
+
+        let exit_reason = pump_rgba_reader_to_shm(
+            &mut reader,
+            RgbaFrameSpec {
+                width,
+                height,
+                frame_len,
+            },
+            &writer,
+            &stopping,
+            &tx,
+        );
+        assert!(exit_reason.is_some());
+        assert_eq!(reader.observed_ptrs.len(), usize::from(frame_count));
+        assert!(
+            reader.observed_ptrs.windows(2).all(|pair| pair[0] == pair[1]),
+            "RGBA decoder buffer was reallocated across frames: {:?}",
+            reader.observed_ptrs
+        );
+        assert!(
+            reader.saw_previous_contents,
+            "RGBA decoder buffer was freshly zeroed instead of reused across frames"
+        );
+        assert_eq!(writer.seq(), u64::from(frame_count) * 2);
+
+        let latest = writer
+            .read_latest_frame()
+            .ok_or_else(|| PrintError::ProtocolError("missing latest SHM frame".to_owned()))?;
+        assert_eq!(latest.width, width);
+        assert_eq!(latest.height, height);
+        assert_eq!(latest.rgba, vec![frame_count; frame_len]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rgba_shm_sink_stops_cleanly_on_cancellation_without_error() -> Result<(), PrintError> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-printd-decoder-shm-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spec = RgbaFrameSpec {
+            width: 2,
+            height: 1,
+            frame_len: 8,
+        };
+        let writer =
+            ShmCameraWriter::create_in(&dir, crate::shm_camera::OWOR_HEADER_BYTES + spec.frame_len)?;
+
+        // Case 1: stopping flag already set prevents any writes and returns None.
+        let stopping = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut bytes = io::Cursor::new(vec![0xABu8; spec.frame_len * 4]);
+        let res = pump_rgba_reader_to_shm(&mut bytes, spec, &writer, &stopping, &tx);
+        assert!(res.is_none());
+        assert_eq!(writer.seq(), 0);
+
+        // Case 2: dropped receiver closes frame_tx and exits cleanly without emitting an error.
+        let stopping = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let res = pump_rgba_reader_to_shm(&mut bytes, spec, &writer, &stopping, &tx);
+        assert!(res.is_none());
+        assert_eq!(writer.seq(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decoder_process_sinks_rgba_directly_to_shm_without_channel_frames()
+    -> Result<(), PrintError> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-printd-decoder-shm-proc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let script = dir.join("emit-rgba.sh");
+        // Emit 3 raw 2x1 RGBA frames (8 bytes each), then exit with diagnostic stderr.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '\\001\\002\\003\\377\\004\\005\\006\\377'\nprintf '\\021\\022\\023\\377\\024\\025\\026\\377'\nprintf '\\041\\042\\043\\377\\044\\045\\046\\377'\necho 'mock rgba stream eof' >&2\nexit 1\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let writer = Arc::new(ShmCameraWriter::create_in(&dir.join("shm"), 4096)?);
+        let (tx, mut rx) = mpsc::channel(4);
+        let _decoder = spawn_videotoolbox_decoder_process(
+            &script,
+            &[],
+            Some(RgbaFrameSpec {
+                width: 2,
+                height: 1,
+                frame_len: 8,
+            }),
+            4096,
+            tx,
+            Some(Arc::clone(&writer)),
+        )?;
+
+        let item = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .map_err(|_| PrintError::ProtocolError("timed out waiting for decoder exit".to_owned()))?
+            .ok_or_else(|| PrintError::ProtocolError("decoder channel closed unexpectedly".to_owned()))?;
+        let Err(PrintError::ProtocolError(msg)) = item else {
+            return Err(PrintError::ProtocolError(
+                "direct SHM decoder should not send Ok(CameraFrame) over channel".to_owned(),
+            ));
+        };
+        assert!(msg.contains("mock rgba stream eof"), "unexpected msg: {msg}");
+        assert_eq!(writer.seq(), 6);
+        let latest = writer
+            .read_latest_frame()
+            .ok_or_else(|| PrintError::ProtocolError("missing frame in SHM".to_owned()))?;
+        assert_eq!(latest.width, 2);
+        assert_eq!(latest.height, 1);
+        assert_eq!(latest.rgba, vec![0o41, 0o42, 0o43, 0o377, 0o44, 0o45, 0o46, 0o377]);
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

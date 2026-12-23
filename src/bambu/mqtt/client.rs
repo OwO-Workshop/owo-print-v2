@@ -11,8 +11,7 @@ use rumqttc::{
     AsyncClient, ConnectReturnCode, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration,
     Transport,
 };
-use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::time::{sleep, timeout};
 
 use crate::bambu::mqtt::commands::build_command_bytes;
@@ -22,6 +21,7 @@ use crate::bambu::mqtt::{
     MQTT_KEEP_ALIVE_SECS, MQTT_MAX_PACKET_BYTES, report_topic, request_topic,
 };
 use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config, parse_sha256_hex};
+use crate::bambu::transport::spawn_utility_thread;
 use crate::core::{
     CredentialStore, LanSocketAddr, PrintError, PrinterCommand, PrinterModel, PrinterTelemetry,
     validate_printer_serial,
@@ -30,6 +30,7 @@ use crate::core::{
 const MQTT_CHANNEL_CAPACITY: usize = 32;
 const INITIAL_CONNECT_TIMEOUT_SECS: u64 = 10;
 const INITIAL_STATUS_TIMEOUT_MS: u64 = 5_000;
+const MQTT_SHUTDOWN_JOIN_TIMEOUT_MS: u64 = 500;
 const MAX_MQTT_KEEP_ALIVE_SECS: u64 = u16::MAX as u64;
 
 static CLIENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -170,13 +171,23 @@ struct ActiveSession {
     client: AsyncClient,
     verifier: Arc<PinnedLanCertVerifier>,
     shutdown_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    done_rx: Option<oneshot::Receiver<()>>,
+    task: std::thread::JoinHandle<()>,
+}
+
+impl ActiveSession {
+    async fn shutdown(mut self) {
+        let _ = self.client.try_disconnect();
+        self.shutdown_tx.send_replace(true);
+        if let Some(done_rx) = self.done_rx.take() {
+            let _ = timeout(Duration::from_millis(MQTT_SHUTDOWN_JOIN_TIMEOUT_MS), done_rx).await;
+        }
+    }
 }
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
         self.shutdown_tx.send_replace(true);
-        self.task.abort();
     }
 }
 
@@ -299,9 +310,46 @@ impl BambuMqttClient {
             tls_config,
         )));
 
-        let (client, mut eventloop) = AsyncClient::new(mqtt_options, MQTT_CHANNEL_CAPACITY);
+        let (client, eventloop) = AsyncClient::new(mqtt_options, MQTT_CHANNEL_CAPACITY);
 
-        await_initial_connack(&mut eventloop, &verifier).await?;
+        let mut telemetry_rx = self.telemetry_tx.subscribe();
+        let mut error_rx = self.error_tx.subscribe();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (connack_tx, connack_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let task = spawn_event_loop(
+            EventLoopContext {
+                eventloop,
+                client: client.clone(),
+                verifier: Arc::clone(&verifier),
+                report_topic: self.report_topic.clone(),
+                request_topic: self.request_topic.clone(),
+                model: self.config.model.clone(),
+                sequence_id: Arc::clone(&self.sequence_id),
+                telemetry_tx: self.telemetry_tx.clone(),
+                error_tx: self.error_tx.clone(),
+                shutdown_rx,
+                initial_backoff_ms: self.config.initial_reconnect_backoff_ms,
+                max_backoff_ms: self.config.max_reconnect_backoff_ms,
+            },
+            connack_tx,
+            done_tx,
+        )?;
+
+        let session = ActiveSession {
+            client: client.clone(),
+            verifier: Arc::clone(&verifier),
+            shutdown_tx,
+            done_rx: Some(done_rx),
+            task,
+        };
+
+        let connack_res = connack_rx.await.map_err(|_| {
+            PrintError::ProtocolError("MQTT worker thread exited before CONNACK".to_owned())
+        })?;
+        connack_res?;
+
         if let Some(fp) = verifier.captured_fingerprint_hex() {
             *self
                 .tofu_fingerprint
@@ -309,40 +357,19 @@ impl BambuMqttClient {
                 .unwrap_or_else(PoisonError::into_inner) = Some(fp);
         }
 
-        subscribe_and_pushall(
+        if let Err(err) = subscribe_and_pushall(
             &client,
             &self.report_topic,
             &self.request_topic,
             &self.sequence_id,
             &self.config.model,
         )
-        .await?;
-
-        let mut telemetry_rx = self.telemetry_tx.subscribe();
-        let mut error_rx = self.error_tx.subscribe();
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let task = spawn_event_loop(EventLoopContext {
-            eventloop,
-            client: client.clone(),
-            verifier: Arc::clone(&verifier),
-            report_topic: self.report_topic.clone(),
-            request_topic: self.request_topic.clone(),
-            model: self.config.model.clone(),
-            sequence_id: Arc::clone(&self.sequence_id),
-            telemetry_tx: self.telemetry_tx.clone(),
-            error_tx: self.error_tx.clone(),
-            shutdown_rx,
-            initial_backoff_ms: self.config.initial_reconnect_backoff_ms,
-            max_backoff_ms: self.config.max_reconnect_backoff_ms,
-        });
-
-        let session = ActiveSession {
-            client,
-            verifier,
-            shutdown_tx,
-            task,
-        };
+        .await
+        {
+            session.shutdown().await;
+            self.telemetry_tx.send_replace(None);
+            return Err(err);
+        }
 
         if let Err(err) = await_initial_telemetry(
             &mut telemetry_rx,
@@ -351,8 +378,7 @@ impl BambuMqttClient {
         )
         .await
         {
-            let _ = session.client.try_disconnect();
-            drop(session);
+            session.shutdown().await;
             self.telemetry_tx.send_replace(None);
             return Err(err);
         }
@@ -376,10 +402,7 @@ impl BambuMqttClient {
         };
 
         if let Some(session) = active {
-            let _ = session.client.try_disconnect();
-            session.shutdown_tx.send_replace(true);
-            session.task.abort();
-            drop(session);
+            session.shutdown().await;
         }
 
         self.telemetry_tx.send_replace(None);
@@ -493,10 +516,28 @@ struct EventLoopContext {
 async fn await_initial_connack(
     eventloop: &mut EventLoop,
     verifier: &PinnedLanCertVerifier,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), PrintError> {
     let connect_future = async {
         loop {
-            match eventloop.poll().await {
+            if *shutdown_rx.borrow() {
+                return Err(PrintError::ProtocolError(
+                    "MQTT connect cancelled before CONNACK".to_owned(),
+                ));
+            }
+            let poll_res = tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return Err(PrintError::ProtocolError(
+                            "MQTT connect cancelled before CONNACK".to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+                res = eventloop.poll() => res,
+            };
+            match poll_res {
                 Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                     if ack.code == ConnectReturnCode::Success {
                         return Ok(());
@@ -552,128 +593,165 @@ async fn subscribe_and_pushall(
     Ok(())
 }
 
-fn spawn_event_loop(mut ctx: EventLoopContext) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut backoff_ms = ctx.initial_backoff_ms;
+fn spawn_event_loop(
+    mut ctx: EventLoopContext,
+    connack_tx: oneshot::Sender<Result<(), PrintError>>,
+    done_tx: oneshot::Sender<()>,
+) -> Result<std::thread::JoinHandle<()>, PrintError> {
+    spawn_utility_thread("owo-mqtt-loop", move || {
+        let _done = done_tx;
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = connack_tx.send(Err(PrintError::ProtocolError(format!(
+                    "failed to build MQTT worker runtime: {err}"
+                ))));
+                return;
+            }
+        };
 
-        loop {
-            if *ctx.shutdown_rx.borrow() {
-                break;
+        runtime.block_on(async move {
+            let connack =
+                await_initial_connack(&mut ctx.eventloop, &ctx.verifier, &mut ctx.shutdown_rx)
+                    .await;
+            let ok = connack.is_ok();
+            if connack_tx.send(connack).is_err() || !ok {
+                return;
             }
 
-            let poll_result = tokio::select! {
-                res = ctx.shutdown_rx.changed() => {
-                    if res.is_err() || *ctx.shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
-                }
-                res = ctx.eventloop.poll() => res,
-            };
+            let mut backoff_ms = ctx.initial_backoff_ms;
 
-            match poll_result {
-                Ok(Event::Incoming(Packet::ConnAck(ack))) => {
-                    backoff_ms = ctx.initial_backoff_ms;
-                    if ack.code == ConnectReturnCode::Success {
-                        let client = ctx.client.clone();
-                        let report_topic = ctx.report_topic.clone();
-                        let request_topic = ctx.request_topic.clone();
-                        let sequence_id = Arc::clone(&ctx.sequence_id);
-                        let model = ctx.model.clone();
-                        let error_tx = ctx.error_tx.clone();
-                        tokio::spawn(async move {
-                            if let Err(err) = subscribe_and_pushall(
-                                &client,
-                                &report_topic,
-                                &request_topic,
-                                &sequence_id,
-                                &model,
-                            )
-                            .await
-                            {
-                                error_tx.send_replace(Some(MqttSessionError::ProtocolError(
-                                    err.to_string(),
-                                )));
-                            }
-                        });
-                    } else {
-                        ctx.error_tx
-                            .send_replace(Some(MqttSessionError::ProtocolError(format!(
-                                "MQTT broker rejected reconnect: {:?}",
-                                ack.code
-                            ))));
-                    }
+            loop {
+                if *ctx.shutdown_rx.borrow() {
+                    break;
                 }
-                Ok(Event::Incoming(Packet::Publish(publish))) => {
-                    backoff_ms = ctx.initial_backoff_ms;
-                    if publish.topic != ctx.report_topic {
+
+                let poll_result = tokio::select! {
+                    biased;
+                    res = ctx.shutdown_rx.changed() => {
+                        if res.is_err() || *ctx.shutdown_rx.borrow() {
+                            break;
+                        }
                         continue;
                     }
-                    let prev = ctx.telemetry_tx.borrow().clone();
-                    match apply_report_patch(prev.as_ref(), &publish.payload) {
-                        Ok(ReportOutcome::TelemetryUpdated(mut updated)) => {
-                            updated.stamp_received();
-                            ctx.telemetry_tx.send_replace(Some(*updated));
-                        }
-                        Ok(ReportOutcome::CommandAck {
-                            command,
-                            sequence_id,
-                            result,
-                            reason,
-                        }) => {
-                            if !is_ack_success(&result) {
-                                ctx.error_tx.send_replace(Some(MqttSessionError::CommandFailed {
-                                    command,
-                                    sequence_id,
-                                    result,
-                                    reason,
-                                }));
-                            }
-                        }
-                        Ok(ReportOutcome::Ignored) => {}
-                        Err(PrintError::DeveloperModeRequired(msg)) => {
-                            ctx.error_tx
-                                .send_replace(Some(MqttSessionError::DeveloperModeRequired(msg)));
-                        }
-                        Err(err) => {
-                            ctx.error_tx
-                                .send_replace(Some(MqttSessionError::ProtocolError(
-                                    err.to_string(),
-                                )));
-                        }
-                    }
+                    res = ctx.eventloop.poll() => res,
+                };
+
+                if *ctx.shutdown_rx.borrow() {
+                    break;
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    ctx.telemetry_tx.send_replace(None);
-                    if let Some(mismatch) = ctx.verifier.last_mismatch() {
-                        ctx.error_tx
-                            .send_replace(Some(MqttSessionError::TlsPinMismatch {
-                                expected: mismatch.expected,
-                                actual: mismatch.actual,
-                            }));
-                        break;
+
+                match poll_result {
+                    Ok(Event::Incoming(Packet::ConnAck(ack))) => {
+                        backoff_ms = ctx.initial_backoff_ms;
+                        if ack.code == ConnectReturnCode::Success {
+                            let client = ctx.client.clone();
+                            let report_topic = ctx.report_topic.clone();
+                            let request_topic = ctx.request_topic.clone();
+                            let sequence_id = Arc::clone(&ctx.sequence_id);
+                            let model = ctx.model.clone();
+                            let error_tx = ctx.error_tx.clone();
+                            let shutdown_rx = ctx.shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = subscribe_and_pushall(
+                                    &client,
+                                    &report_topic,
+                                    &request_topic,
+                                    &sequence_id,
+                                    &model,
+                                )
+                                .await
+                                    && !*shutdown_rx.borrow()
+                                {
+                                    error_tx.send_replace(Some(MqttSessionError::ProtocolError(
+                                        err.to_string(),
+                                    )));
+                                }
+                            });
+                        } else {
+                            ctx.error_tx.send_replace(Some(MqttSessionError::ProtocolError(
+                                format!("MQTT broker rejected reconnect: {:?}", ack.code),
+                            )));
+                        }
                     }
-
-                    ctx.error_tx
-                        .send_replace(Some(MqttSessionError::ProtocolError(format!(
-                            "MQTT connection interrupted: {err}"
-                        ))));
-
-                    let delay = Duration::from_millis(backoff_ms);
-                    backoff_ms = backoff_ms.saturating_mul(2).min(ctx.max_backoff_ms);
-
-                    tokio::select! {
-                        res = ctx.shutdown_rx.changed() => {
-                            if res.is_err() || *ctx.shutdown_rx.borrow() {
-                                break;
+                    Ok(Event::Incoming(Packet::Publish(publish))) => {
+                        backoff_ms = ctx.initial_backoff_ms;
+                        if publish.topic != ctx.report_topic {
+                            continue;
+                        }
+                        let prev = ctx.telemetry_tx.borrow().clone();
+                        match apply_report_patch(prev.as_ref(), &publish.payload) {
+                            Ok(ReportOutcome::TelemetryUpdated(mut updated)) => {
+                                updated.stamp_received();
+                                ctx.telemetry_tx.send_replace(Some(*updated));
+                            }
+                            Ok(ReportOutcome::CommandAck {
+                                command,
+                                sequence_id,
+                                result,
+                                reason,
+                            }) => {
+                                if !is_ack_success(&result) {
+                                    ctx.error_tx.send_replace(Some(
+                                        MqttSessionError::CommandFailed {
+                                            command,
+                                            sequence_id,
+                                            result,
+                                            reason,
+                                        },
+                                    ));
+                                }
+                            }
+                            Ok(ReportOutcome::Ignored) => {}
+                            Err(PrintError::DeveloperModeRequired(msg)) => {
+                                ctx.error_tx.send_replace(Some(
+                                    MqttSessionError::DeveloperModeRequired(msg),
+                                ));
+                            }
+                            Err(err) => {
+                                ctx.error_tx
+                                    .send_replace(Some(MqttSessionError::ProtocolError(
+                                        err.to_string(),
+                                    )));
                             }
                         }
-                        _ = sleep(delay) => {}
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        ctx.telemetry_tx.send_replace(None);
+                        if let Some(mismatch) = ctx.verifier.last_mismatch() {
+                            ctx.error_tx
+                                .send_replace(Some(MqttSessionError::TlsPinMismatch {
+                                    expected: mismatch.expected,
+                                    actual: mismatch.actual,
+                                }));
+                            break;
+                        }
+
+                        ctx.error_tx
+                            .send_replace(Some(MqttSessionError::ProtocolError(format!(
+                                "MQTT connection interrupted: {err}"
+                            ))));
+
+                        let delay = Duration::from_millis(backoff_ms);
+                        backoff_ms = backoff_ms.saturating_mul(2).min(ctx.max_backoff_ms);
+
+                        tokio::select! {
+                            biased;
+                            res = ctx.shutdown_rx.changed() => {
+                                if res.is_err() || *ctx.shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = sleep(delay) => {}
+                        }
                     }
                 }
             }
-        }
+        });
     })
 }
 

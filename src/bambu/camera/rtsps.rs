@@ -24,6 +24,7 @@ use super::{
 use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config};
 use crate::bambu::transport::{map_handshake_error, read_bounded_utf8_line};
 use crate::core::{AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
+use crate::shm_camera::ShmCameraWriter;
 
 pub use super::decoder::{
     JpegStreamExtractor, build_ffmpeg_videotoolbox_args, build_ffmpeg_videotoolbox_rgba_args,
@@ -139,6 +140,7 @@ pub(crate) async fn start_rtsps_stream(
     config: &BambuCameraConfig,
     access_code: AccessCode,
     verifier: Arc<PinnedLanCertVerifier>,
+    shm_sink: Option<Arc<ShmCameraWriter>>,
 ) -> Result<CameraFrameStream, PrintError> {
     let tcp = match timeout(
         config.io_timeout,
@@ -195,8 +197,13 @@ pub(crate) async fn start_rtsps_stream(
     let stream_read_timeout = config.stream_read_timeout;
     let keepalive_period = keepalive_interval(session_info.timeout_secs);
 
-    let maybe_decoder =
-        spawn_videotoolbox_decoder(&decoder_mode, sdp_info.codec, max_frame_bytes, tx.clone())?;
+    let maybe_decoder = spawn_videotoolbox_decoder(
+        &decoder_mode,
+        sdp_info.codec,
+        max_frame_bytes,
+        tx.clone(),
+        shm_sink,
+    )?;
 
     if sdp_info.codec == RtspsVideoCodec::Hevc && maybe_decoder.is_none() {
         return Err(PrintError::ProtocolError(

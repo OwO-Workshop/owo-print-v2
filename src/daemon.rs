@@ -70,6 +70,16 @@ pub trait CameraStreamProvider: Send + Sync {
         &self,
         printer_id: Option<&str>,
     ) -> Result<CameraFrameStream, PrintError>;
+
+    /// Starts a camera stream with a direct SHM writer sink so RGBA8 hardware decoders can write
+    /// directly into shared memory without per-frame channel allocations.
+    async fn start_camera_stream_to_shm(
+        &self,
+        printer_id: Option<&str>,
+        _writer: Arc<ShmCameraWriter>,
+    ) -> Result<CameraFrameStream, PrintError> {
+        self.start_camera_stream(printer_id).await
+    }
 }
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -716,7 +726,7 @@ async fn handle_inbound_stream_open(
                 let _ = res;
                 return;
             }
-            res = provider.start_camera_stream(printer_id.as_deref()) => res,
+            res = provider.start_camera_stream_to_shm(printer_id.as_deref(), Arc::clone(&writer)) => res,
         };
         let frames = match start_res {
             Ok(frames) => frames,
