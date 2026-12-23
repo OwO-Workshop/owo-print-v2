@@ -376,15 +376,21 @@ fn owo_component_manifest_conforms_to_v2_schema() -> Result<(), Box<dyn std::err
     assert_eq!(manifest["schema_version"], json!(2));
     assert_eq!(manifest["service_id"], json!("print"));
     assert_eq!(manifest["transport"], json!("owod"));
+    assert_eq!(manifest["bundle_name"], json!("OwO Print.app"));
+    assert_eq!(manifest["executable_rel"], json!("Contents/MacOS/owo-printd"));
+    assert_eq!(manifest["launch"]["bundle_name"], json!("OwO Print.app"));
+    assert_eq!(
+        manifest["launch"]["executable_rel"],
+        json!("Contents/MacOS/owo-printd")
+    );
     assert_eq!(
         manifest["launch"]["keep_alive"],
         json!({ "SuccessfulExit": false })
     );
-    assert!(
-        manifest["launch"]
-            .get("associated_bundle_identifiers")
-            .is_none(),
-        "must not attach dev.owo.mux associated_bundle_identifiers to printd"
+    assert_eq!(
+        manifest["launch"]["associated_bundle_identifiers"],
+        json!(["dev.owo.printd"]),
+        "must bind LaunchAgent to OwO Print.app (dev.owo.printd), never Zone B1 dev.owo.mux"
     );
 
     let checks = manifest["doctor"]["checks"]
@@ -405,7 +411,10 @@ fn owo_component_manifest_conforms_to_v2_schema() -> Result<(), Box<dyn std::err
         .find(|c| c["kind"] == json!("command"))
         .ok_or("missing kind='command' doctor probe for --doctor")?;
     assert!(cmd_check["id"].as_str().is_some_and(|s| !s.is_empty()));
-    assert_eq!(manifest["doctor"]["bin_rel"], json!("libexec/owo-printd"));
+    assert_eq!(
+        manifest["doctor"]["bin_rel"],
+        json!("Contents/MacOS/owo-printd")
+    );
     assert_eq!(manifest["doctor"]["args"], json!(["--doctor"]));
 
     Ok(())

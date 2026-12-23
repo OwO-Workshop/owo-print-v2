@@ -21,7 +21,10 @@ use crate::bambu::camera::{
 };
 use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config};
 use crate::bambu::transport::map_handshake_error;
-use crate::core::{AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
+use crate::core::{
+    AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError,
+    translate_lan_io_error,
+};
 
 pub const LEGACY_AUTH_PACKET_LEN: usize = 80;
 pub const LEGACY_AUTH_MAGIC: u32 = 0x0000_0040;
@@ -212,7 +215,8 @@ pub(crate) async fn start_legacy_6000_stream(
             "timed out connecting to legacy camera port {}",
             config.addr
         ))
-    })??;
+    })?
+    .map_err(|err| translate_lan_io_error(err, &config.addr.to_string()))?;
 
     let mut tls = timeout(config.io_timeout, connector.connect(server_name, tcp))
         .await

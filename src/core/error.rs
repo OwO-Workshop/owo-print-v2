@@ -67,6 +67,10 @@ pub enum PrintError {
     #[error("camera decoder missing: {0}")]
     DecoderMissing(String),
 
+    /// macOS 15+ Local Network privacy blocked LAN communication with the printer.
+    #[error("macOS Local Network permission denied: {0}")]
+    LocalNetworkDenied(String),
+
     /// Underlying file or socket I/O failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

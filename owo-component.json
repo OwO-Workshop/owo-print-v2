@@ -5,9 +5,16 @@
   "name": "OwO Print",
   "description": "LAN-only Bambu Lab H2C 3D printer daemon, headless slicer, local model library, and live camera SHM bridge over owod.",
   "transport": "owod",
+  "bundle_name": "OwO Print.app",
+  "executable_rel": "Contents/MacOS/owo-printd",
   "launch": {
-    "bin_rel": "libexec/owo-printd",
+    "bundle_name": "OwO Print.app",
+    "executable_rel": "Contents/MacOS/owo-printd",
+    "bin_rel": "Contents/MacOS/owo-printd",
     "label": "dev.owo.printd",
+    "associated_bundle_identifiers": [
+      "dev.owo.printd"
+    ],
     "args": [
       "--socket",
       "${OWO_HOME}/global/run/owod.sock"
@@ -18,7 +25,7 @@
     "run_at_load": true
   },
   "doctor": {
-    "bin_rel": "libexec/owo-printd",
+    "bin_rel": "Contents/MacOS/owo-printd",
     "args": [
       "--doctor"
     ],
@@ -32,8 +39,8 @@
       {
         "id": "print-binary-present",
         "kind": "path_exists",
-        "target_rel": "libexec/owo-printd",
-        "fix_hint": "Reinstall owo-printd so libexec/owo-printd exists inside the product prefix."
+        "target_rel": "Contents/MacOS/owo-printd",
+        "fix_hint": "Reinstall OwO Print.app so Contents/MacOS/owo-printd exists inside the bundle prefix."
       },
       {
         "id": "print-models-dir-mode",
@@ -44,8 +51,8 @@
       {
         "id": "print-doctor-command",
         "kind": "command",
-        "target_rel": "libexec/owo-printd",
-        "fix_hint": "Run libexec/owo-printd --doctor to verify local socket path and model library initialization."
+        "target_rel": "Contents/MacOS/owo-printd",
+        "fix_hint": "Run OwO Print.app/Contents/MacOS/owo-printd --doctor to verify local socket, Local Network consent, and model library initialization."
       }
     ]
   },

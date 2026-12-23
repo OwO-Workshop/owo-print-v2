@@ -23,7 +23,10 @@ use super::{
 };
 use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config};
 use crate::bambu::transport::{map_handshake_error, read_bounded_utf8_line};
-use crate::core::{AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError};
+use crate::core::{
+    AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError,
+    is_local_network_denied_io, translate_lan_io_error,
+};
 use crate::shm_camera::ShmCameraWriter;
 
 pub use super::decoder::{
@@ -154,6 +157,9 @@ pub(crate) async fn start_rtsps_stream(
                 "RTSPS camera connection refused on printer; enable Settings > Network > LAN Only Liveview on the printer touchscreen"
                     .to_owned(),
             ));
+        }
+        Ok(Err(err)) if is_local_network_denied_io(&err) => {
+            return Err(translate_lan_io_error(err, &config.addr.to_string()));
         }
         Ok(Err(err)) => {
             return Err(PrintError::ProtocolError(format!(

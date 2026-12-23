@@ -10,6 +10,7 @@ pub mod domain;
 pub mod error;
 pub mod lan_guard;
 pub mod lan_ip;
+pub mod local_network;
 pub mod printer_id;
 pub mod safety;
 
@@ -38,6 +39,16 @@ pub use domain::{
 pub use error::PrintError;
 pub use lan_guard::{LanGuard, LanIp, LanSocketAddr};
 pub use lan_ip::{LanIpError, LanIpValidator, LanPrinterIp};
+pub use local_network::{
+    DEFAULT_PREFLIGHT_TIMEOUT, DNS_SERVICE_ERR_POLICY_DENIED, LOCAL_NETWORK_PERMISSION_ID,
+    LOCAL_NETWORK_SETTINGS_PATH, LOCAL_NETWORK_SETTINGS_URL, LocalNetworkPreflightReport,
+    LocalNetworkStatus, MAX_PREFLIGHT_TIMEOUT, NwConnectionState, NwErrorDomain, PRINT_BUNDLE_ID,
+    PermReportDelivery, build_auth_perm_report_params, build_auth_perm_report_service_call,
+    clamp_preflight_timeout, classify_nw_transition, format_local_network_denied_message,
+    is_local_network_denied_errno, is_local_network_denied_io, preflight_local_network,
+    preflight_local_network_blocking, report_local_network_permission_best_effort,
+    translate_lan_io_error, translate_print_error,
+};
 pub use printer_id::{PrinterId, PrinterIdError};
 pub use safety::{
     GCODE_HARD_BLOCKLIST, GcodeFilter, MAX_GCODE_LINE_BYTES, MAX_GCODE_LINES, TempCaps,
