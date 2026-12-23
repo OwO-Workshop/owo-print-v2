@@ -29,6 +29,7 @@ use crate::bambu::ftps::{
     BAMBU_FTPS_USERNAME, DEFAULT_PLATE_INDEX, FTPS_IO_TIMEOUT_SECS, FTPS_MAX_LIST_BYTES,
     FTPS_MAX_LIST_ENTRIES, FTPS_UPLOAD_CHUNK_BYTES,
 };
+use crate::bambu::mqtt::client::pin_current_thread_utility_qos;
 use crate::bambu::tls::{PinnedLanCertVerifier, lan_crypto_provider, parse_sha256_hex};
 use crate::bambu::transport::{
     encode_hex_lower, load_access_code, map_handshake_error, read_bounded_utf8_line,
@@ -146,9 +147,8 @@ impl BambuFtpsUploader {
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         let path_owned = local_path.to_path_buf();
-        let std_file = tokio::task::spawn_blocking(move || open_3mf_file(&path_owned))
-            .await
-            .map_err(|err| PrintError::ProtocolError(format!("3MF open task failed: {err}")))??;
+        let std_file =
+            spawn_utility_blocking("owo-ftps-open", move || open_3mf_file(&path_owned)).await??;
         self.upload_open_3mf(std_file, target, plate_index, on_progress)
             .await
     }
@@ -161,12 +161,10 @@ impl BambuFtpsUploader {
         on_progress: ProgressCallback,
     ) -> Result<UploadedProjectFile, PrintError> {
         let resolved = resolve_upload_paths(&target)?;
-        let (std_file, validated_meta) =
-            tokio::task::spawn_blocking(move || validate_open_3mf_file(file, plate_index))
-                .await
-                .map_err(|err| {
-                    PrintError::ProtocolError(format!("3MF validation task failed: {err}"))
-                })??;
+        let (std_file, validated_meta) = spawn_utility_blocking("owo-ftps-validate", move || {
+            validate_open_3mf_file(file, plate_index)
+        })
+        .await??;
         let async_file = File::from_std(std_file);
 
         let mut session = self.login().await?;
@@ -661,4 +659,47 @@ async fn stream_file_to_data_socket(
 
     let digest = hasher.finalize();
     Ok((bytes_sent, encode_hex_lower(&digest)))
+}
+
+async fn spawn_utility_blocking<T, F>(name: &str, f: F) -> Result<T, PrintError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            pin_current_thread_utility_qos();
+            let _ = tx.send(f());
+        })
+        .map_err(|err| PrintError::ProtocolError(format!("failed spawning {name} thread: {err}")))?;
+    rx.await
+        .map_err(|err| PrintError::ProtocolError(format!("{name} task failed: {err}")))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::bambu::mqtt::client::{QOS_CLASS_UTILITY, current_thread_qos_class};
+
+    #[tokio::test]
+    async fn ftps_utility_worker_runs_at_qos_class_utility_without_mutating_caller()
+    -> Result<(), PrintError> {
+        let caller_before = current_thread_qos_class().map_err(|rc| {
+            PrintError::ProtocolError(format!("pthread_get_qos_class_np failed: {rc}"))
+        })?;
+        let worker_qos = spawn_utility_blocking("owo-ftps-qos-test", current_thread_qos_class)
+            .await?
+            .map_err(|rc| {
+                PrintError::ProtocolError(format!("worker pthread_get_qos_class_np failed: {rc}"))
+            })?;
+        let caller_after = current_thread_qos_class().map_err(|rc| {
+            PrintError::ProtocolError(format!("pthread_get_qos_class_np failed: {rc}"))
+        })?;
+
+        assert_eq!(worker_qos, QOS_CLASS_UTILITY);
+        assert_eq!(caller_before, caller_after);
+        Ok(())
+    }
 }

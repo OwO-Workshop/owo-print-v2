@@ -62,13 +62,12 @@ pub struct OworRgba8Frame {
     pub rgba: Vec<u8>,
 }
 
-/// Encodes an RGBA8 frame with the canonical 28-byte little-endian `OWOR` header.
-pub fn encode_owor_rgba8_frame(
+fn encode_owor_header(
     width: u32,
     height: u32,
     timestamp_ms: u64,
-    rgba: &[u8],
-) -> Result<Vec<u8>, PrintError> {
+    rgba_len: usize,
+) -> Result<[u8; OWOR_HEADER_BYTES], PrintError> {
     if width == 0 || height == 0 || width > MAX_OWOR_DIM || height > MAX_OWOR_DIM {
         return Err(PrintError::ProtocolError(format!(
             "invalid OWOR frame dimensions {width}x{height}"
@@ -83,20 +82,32 @@ pub fn encode_owor_rgba8_frame(
             "OWOR frame size {expected_bytes} exceeds limit {MAX_OWOR_FRAMEBUFFER_BYTES}"
         )));
     }
-    if rgba.len() != expected_bytes {
+    if rgba_len != expected_bytes {
         return Err(PrintError::ProtocolError(format!(
-            "OWOR RGBA8 payload length {} does not match {width}x{height}x4 ({expected_bytes})",
-            rgba.len()
+            "OWOR RGBA8 payload length {rgba_len} does not match {width}x{height}x4 ({expected_bytes})"
         )));
     }
 
-    let mut buf = Vec::with_capacity(OWOR_HEADER_BYTES + expected_bytes);
-    buf.extend_from_slice(OWOR_MAGIC);
-    buf.extend_from_slice(&OWOR_VERSION.to_le_bytes());
-    buf.extend_from_slice(&width.to_le_bytes());
-    buf.extend_from_slice(&height.to_le_bytes());
-    buf.extend_from_slice(&OWOR_FORMAT_RGBA8.to_le_bytes());
-    buf.extend_from_slice(&timestamp_ms.to_le_bytes());
+    let mut header = [0u8; OWOR_HEADER_BYTES];
+    header[0..4].copy_from_slice(OWOR_MAGIC);
+    header[4..8].copy_from_slice(&OWOR_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&width.to_le_bytes());
+    header[12..16].copy_from_slice(&height.to_le_bytes());
+    header[16..20].copy_from_slice(&OWOR_FORMAT_RGBA8.to_le_bytes());
+    header[20..28].copy_from_slice(&timestamp_ms.to_le_bytes());
+    Ok(header)
+}
+
+/// Encodes an RGBA8 frame with the canonical 28-byte little-endian `OWOR` header.
+pub fn encode_owor_rgba8_frame(
+    width: u32,
+    height: u32,
+    timestamp_ms: u64,
+    rgba: &[u8],
+) -> Result<Vec<u8>, PrintError> {
+    let header = encode_owor_header(width, height, timestamp_ms, rgba.len())?;
+    let mut buf = Vec::with_capacity(OWOR_HEADER_BYTES + rgba.len());
+    buf.extend_from_slice(&header);
     buf.extend_from_slice(rgba);
     Ok(buf)
 }
@@ -268,7 +279,8 @@ impl ShmCameraWriter {
         self.header().seq.load(Ordering::Acquire)
     }
 
-    /// Encodes and writes an `OWOR` RGBA8 frame into the seqlock region, returning the new even `seq`.
+    /// Encodes and writes an `OWOR` RGBA8 frame directly into the seqlock `mmap` region
+    /// without intermediate heap allocation, returning the new even `seq`.
     pub fn write_frame(
         &self,
         width: u32,
@@ -276,20 +288,28 @@ impl ShmCameraWriter {
         timestamp_ms: u64,
         rgba: &[u8],
     ) -> Result<u64, PrintError> {
-        let encoded = encode_owor_rgba8_frame(width, height, timestamp_ms, rgba)?;
-        if encoded.len() > self.payload_capacity {
+        let header = encode_owor_header(width, height, timestamp_ms, rgba.len())?;
+        let total_len = OWOR_HEADER_BYTES
+            .checked_add(rgba.len())
+            .ok_or_else(|| PrintError::ProtocolError("OWOR frame size overflow".to_owned()))?;
+        if total_len > self.payload_capacity {
             return Err(PrintError::ProtocolError(format!(
-                "OWOR frame ({} B) exceeds SHM capacity ({} B)",
-                encoded.len(),
+                "OWOR frame ({total_len} B) exceeds SHM capacity ({} B)",
                 self.payload_capacity
             )));
         }
-        let payload_len = u32::try_from(encoded.len())
+        let payload_len = u32::try_from(total_len)
             .map_err(|_| PrintError::ProtocolError("OWOR frame length overflows u32".to_owned()))?;
 
         let _guard = self.write_lock.lock().map_err(|_| {
             PrintError::ProtocolError("SHM camera write lock poisoned".to_owned())
         })?;
+        let Some((hdr_dst, px_dst)) = self.payload_atoms().split_at_checked(OWOR_HEADER_BYTES)
+        else {
+            return Err(PrintError::ProtocolError(
+                "SHM payload capacity smaller than OWOR header".to_owned(),
+            ));
+        };
 
         let hdr = self.header();
         let prev = hdr.seq.load(Ordering::Relaxed);
@@ -299,8 +319,10 @@ impl ShmCameraWriter {
 
         hdr.payload_len.store(payload_len, Ordering::Relaxed);
         hdr.flags.store(0, Ordering::Relaxed);
-        let dst = self.payload_atoms();
-        for (slot, &byte) in dst.iter().zip(encoded.iter()) {
+        for (slot, &byte) in hdr_dst.iter().zip(header.iter()) {
+            slot.store(byte, Ordering::Relaxed);
+        }
+        for (slot, &byte) in px_dst.iter().zip(rgba.iter()) {
             slot.store(byte, Ordering::Relaxed);
         }
         fence(Ordering::Release);
@@ -433,25 +455,29 @@ pub async fn pump_camera_stream_to_shm(
     writer: Arc<ShmCameraWriter>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<u64, PrintError> {
+    let start_seq = writer.seq();
     let mut written: u64 = 0;
     let mut logged_write_err = false;
+    let total_written = |channel_written: u64, writer: &ShmCameraWriter| {
+        channel_written.max((writer.seq() / 2).saturating_sub(start_seq / 2))
+    };
 
     loop {
         if *cancel.borrow() {
-            return Ok(written);
+            return Ok(total_written(written, &writer));
         }
 
         let next = tokio::select! {
             biased;
             res = cancel.wait_for(|&v| v) => {
                 let _ = res;
-                return Ok(written);
+                return Ok(total_written(written, &writer));
             }
             item = frames.recv() => item,
         };
 
         match next {
-            None => return Ok(written),
+            None => return Ok(total_written(written, &writer)),
             Some(Err(err)) => return Err(err),
             Some(Ok(frame)) => {
                 if frame.format != CameraFrameFormat::Rgba {
@@ -654,6 +680,43 @@ mod tests {
 
         // 4 threads * 150 writes = 600 committed frames => final seq == 1200 (never lost an update).
         assert_eq!(writer.seq(), 4 * 150 * 2);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_write_frame_matches_encoded_owor_bytes_and_rejects_invalid_inputs()
+    -> Result<(), PrintError> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-printd-shm-direct-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let width = 4u32;
+        let height = 3u32;
+        let rgba: Vec<u8> = (0u8..48).collect();
+        let expected = encode_owor_rgba8_frame(width, height, 1_700_000_042, &rgba)?;
+
+        let writer = ShmCameraWriter::create_in(&dir, expected.len())?;
+        let seq = writer.write_frame(width, height, 1_700_000_042, &rgba)?;
+        assert_eq!(seq, 2);
+
+        let raw_payload: Vec<u8> = writer.payload_atoms()[..expected.len()]
+            .iter()
+            .map(|a| a.load(Ordering::Acquire))
+            .collect();
+        assert_eq!(raw_payload, expected);
+
+        // Validation errors must fail before touching seqlock sequence.
+        assert!(writer.write_frame(0, height, 1, &rgba).is_err());
+        assert!(writer.write_frame(width, height, 1, &rgba[..4]).is_err());
+        assert!(
+            writer
+                .write_frame(width + 1, height, 1, &[0u8; 60])
+                .is_err()
+        );
+        assert_eq!(writer.seq(), 2);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
