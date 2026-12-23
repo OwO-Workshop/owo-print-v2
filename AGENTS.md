@@ -21,14 +21,15 @@ Single crate `owo-printd` (`src/lib.rs` + `src/bin/owo-printd.rs`):
 | Tier | Scope | Command |
 |------|-------|---------|
 | Tier 1 (Unit) | Pure unit tests (`LanGuard`, `TempCaps`, `GcodeFilter`, H2C telemetry/Vortek, `.3mf` inspector, `OWOR` codec, daemon framing) | `cargo test --lib` |
-| Tier 2 (Integration) | Slicer presets, pre-upload safety gates, CLI onboarding/`--doctor`, SHM handoffs, daemon reconnect/`SIGTERM`, manifest schema | `cargo test --tests` |
+| Tier 2 (Integration) | Slicer presets, pre-upload safety gates, CLI onboarding/`--doctor`, SHM handoffs, daemon reconnect/`SIGTERM`/offline dispatch, manifest schema | `cargo test --tests` |
 | Tier 3 (Sim / Loopback) | Local TLS loopback MQTT (`:8883`), FTPS (`:990`), and RTSPS (`:322`) keep-alive/stall/teardown fault simulations | `cargo test --features test-loopback` |
-| Tier 4 (Agent Fuzzing) | Adversarial malformed-input and protocol boundary probing via CLI, MCP, and `owod` RPC (`agent-fuzzing` skill before release) | `OWO_REQUIRE_OWOD_CONFORMANCE=1 cargo test --test owod_conformance -- --nocapture` |
-| Tier 5 (Control Parity, `PROG-104`) | Real isolated `owod` + real `owo-printd` + `owo` CLI + `owo mcp` + live `StateTable` + `stream.open` (`SCM_RIGHTS` `OWOR` SHM) | `OWO_REQUIRE_OWOD_CONFORMANCE=1 cargo test --test owod_conformance -- --nocapture` |
+| Tier 4 (Agent Fuzzing, `PROG-008`) | Unscripted adversarial probing via Agent Entry Points before release (saved malformed-input regressions live in `tests/owod_conformance.rs`) | Run `agent-fuzzing` skill against Agent Entry Points |
+| Tier 5 (Control Parity, `PROG-104`) | Hermetic real `owod` (`--data-dir`, `OWO_LAUNCHCTL=forbid`, `OWO_APP_BUNDLE_DIRS=""`) + real `owo-printd` + `owo` CLI + `owo mcp` + live `StateTable` + `stream.open` (`SCM_RIGHTS` `OWOR` SHM) + outage fail-closed | `OWO_REQUIRE_OWOD_CONFORMANCE=1 cargo test --test owod_conformance -- --nocapture` |
 
-Binary resolution for `tests/owod_conformance.rs` (no hardcoded paths):
-- Override explicitly with `OWOD_BIN` and `OWO_BIN`, otherwise auto-discovers paired `owod`/`owo` in sibling `owo-core-v2`/`owo-core` `target/{debug,release}`, `${OWO_HOME}` / `${HOME}/.owo/global/releases/current/bin`, or `PATH`.
+Binary resolution and scope limits for `tests/owod_conformance.rs` (no hardcoded paths):
+- Override explicitly with `OWOD_BIN` and/or `OWO_BIN` (invalid explicit paths fail closed), otherwise auto-discovers paired `owod`/`owo` in sibling `owo-core-v2`/`owo-core` `target/{debug,release}`, `${OWO_HOME}` / `${HOME}/.owo/global/releases/current/bin`, or `PATH`.
 - Set `OWO_REQUIRE_OWOD_CONFORMANCE=1` to fail closed if `owod`/`owo` binaries are missing (recommended locally; unset skips gracefully on bare CI hosts).
+- **Control Parity scope limits (`PROG-104`):** `SurfaceSpec { surface: "print", path: "view" }` is verified as registered (`declared-only` in this crate; UI rendering lives in companion app); live Bambu LAN hardware and Pillar 5 approval UI prompts are outside this crate's CI harness.
 
 ## Agent Entry Points (`PROG-010`)
 

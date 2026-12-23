@@ -1,34 +1,169 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Focused offline daemon lifecycle and manifest integration tests:
+//! Focused offline daemon lifecycle, fault-injection, and manifest integration tests:
 //! - Reconnect with exponential backoff after an `owod` socket drop (fresh `instance_id`)
 //! - Graceful `SIGTERM` shutdown exit (`ExitCode::SUCCESS`) of the `owo-printd` binary
+//! - Offline `run_daemon_session` reactive `state.publish`, `service.call` error framing, and
+//!   unsupported top-level RPC method (`METHOD_NOT_FOUND`) coverage
 //! - `owo-component.json` v2 schema conformance
 //!
 //! Full end-to-end `owod` v2 wire protocol, CLI, MCP, `StateTable`, `SCREAMING_SNAKE_CASE` error,
 //! and `stream.open` SHM conformance live in `tests/owod_conformance.rs` against real `owod`/`owo`.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use owo_printd::core::backend::{CameraFrameStream, PrinterBackend, ProgressCallback};
+use owo_printd::core::domain::{
+    GcodeState, PrinterCommand, PrinterTelemetry, UploadTarget, UploadedProjectFile,
+};
+use owo_printd::core::error::PrintError;
 use owo_printd::daemon::{
-    ReconnectConfig, connect_and_run_with_shutdown, read_json_frame, write_json_frame,
+    ReconnectConfig, connect_and_run_with_shutdown, read_json_frame, run_daemon_session,
+    write_json_frame,
 };
 use owo_printd::models::ModelLibrary;
-use owo_printd::service::{PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService};
+use owo_printd::service::{PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, PrinterEntry};
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    PathBuf::from(format!("/tmp/{prefix}-{}-{n}", std::process::id()))
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child: Some(child),
+            reaped: false,
+        }
+    }
+
+    fn id(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    fn take(mut self) -> Option<Child> {
+        self.reaped = true;
+        self.child.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.reaped = true;
+                return;
+            }
+            if let Ok(pid) = i32::try_from(child.id())
+                && pid > 0
+            {
+                // SAFETY: sending SIGTERM to our own live, unreaped test child process PID.
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            for _ in 0..20 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    self.reaped = true;
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+struct WatchOnlyBackend {
+    telem_tx: watch::Sender<Option<PrinterTelemetry>>,
+}
+
+impl WatchOnlyBackend {
+    fn new(initial: PrinterTelemetry) -> Self {
+        let (telem_tx, _) = watch::channel(Some(initial));
+        Self { telem_tx }
+    }
+
+    fn push_telemetry(&self, telemetry: PrinterTelemetry) {
+        let _ = self.telem_tx.send(Some(telemetry));
+    }
+}
+
+#[async_trait]
+impl PrinterBackend for WatchOnlyBackend {
+    async fn connect(&self) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+        self.telem_tx.subscribe()
+    }
+
+    async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
+        Ok(())
+    }
+
+    async fn upload_3mf(
+        &self,
+        _file: File,
+        target: UploadTarget,
+        _plate_index: u32,
+        _on_progress: ProgressCallback,
+    ) -> Result<UploadedProjectFile, PrintError> {
+        Ok(UploadedProjectFile {
+            remote_path: format!("/{}", target.remote_filename),
+            project_url: format!("file:///mnt/sdcard/{}", target.remote_filename),
+            bytes_written: 0,
+            sha256_hex: "0".repeat(64),
+        })
+    }
+
+    async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
+        let (_tx, rx) = mpsc::channel(1);
+        Ok(rx)
+    }
 }
 
 /// Minimal 3-frame `owod` socket handshake acceptor for offline disconnect/SIGTERM fault tests.
@@ -67,12 +202,10 @@ async fn accept_minimal_handshake(
 
 #[tokio::test]
 async fn daemon_reconnects_after_owod_socket_drop() -> Result<(), Box<dyn std::error::Error>> {
-    let base = unique_temp_dir("opd-reconn");
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base)?;
-    let sock_path = base.join("owod.sock");
+    let base = TempDirGuard::new("opd-reconn")?;
+    let sock_path = base.path().join("owod.sock");
 
-    let models = ModelLibrary::open(base.join("models"))?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
     let svc = Arc::new(PrintService::new(models));
     let listener = UnixListener::bind(&sock_path)?;
 
@@ -104,44 +237,46 @@ async fn daemon_reconnects_after_owod_socket_drop() -> Result<(), Box<dyn std::e
     tokio::time::timeout(Duration::from_secs(2), daemon_task).await???;
     drop(conn2);
     drop(listener);
-    let _ = fs::remove_dir_all(&base);
     Ok(())
 }
 
 #[tokio::test]
 async fn daemon_binary_exits_gracefully_on_sigterm() -> Result<(), Box<dyn std::error::Error>> {
-    let base = unique_temp_dir("opd-sigterm");
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base)?;
-    let sock_path = base.join("owod.sock");
+    let base = TempDirGuard::new("opd-sigterm")?;
+    let sock_path = base.path().join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
 
     let bin_path = env!("CARGO_BIN_EXE_owo-printd");
-    let mut child = Command::new(bin_path)
-        .arg("--socket")
-        .arg(&sock_path)
-        .env("OWO_HOME", &base)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let child = ChildGuard::new(
+        Command::new(bin_path)
+            .arg("--socket")
+            .arg(&sock_path)
+            .env("OWO_HOME", base.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
 
     let (mut conn, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
     let _ = accept_minimal_handshake(&mut conn).await?;
 
-    let child_pid = i32::try_from(child.id())?;
-    // SAFETY: sending SIGTERM to our own spawned child process PID.
+    let child_pid = i32::try_from(child.id().ok_or("missing child pid")?)?;
+    assert!(child_pid > 0, "expected positive child pid");
+    // SAFETY: sending SIGTERM to our own live spawned child process PID.
     let rc = unsafe { libc::kill(child_pid, libc::SIGTERM) };
     assert_eq!(rc, 0, "libc::kill(SIGTERM) failed");
 
+    let mut raw_child = child.take().ok_or("child already taken")?;
     let status = tokio::task::spawn_blocking(move || {
         for _ in 0..60 {
-            if let Some(st) = child.try_wait()? {
+            if let Some(st) = raw_child.try_wait()? {
                 return Ok::<_, std::io::Error>(st);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = child.kill();
-        child.wait()
+        let _ = raw_child.kill();
+        raw_child.wait()
     })
     .await??;
 
@@ -152,7 +287,83 @@ async fn daemon_binary_exits_gracefully_on_sigterm() -> Result<(), Box<dyn std::
 
     drop(conn);
     drop(listener);
-    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_session_publishes_reactive_state_and_frames_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = TempDirGuard::new("opd-sess")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let backend = Arc::new(WatchOnlyBackend::new(PrinterTelemetry {
+        gcode_state: GcodeState::Idle,
+        ..PrinterTelemetry::default()
+    }));
+    let mut svc = PrintService::new(models);
+    svc.register_printer(PrinterEntry {
+        id: "h2c-offline".to_owned(),
+        name: "Bambu H2C".to_owned(),
+        model: "h2c".to_owned(),
+        backend: Arc::clone(&backend) as Arc<dyn PrinterBackend>,
+    });
+    let svc = Arc::new(svc);
+
+    let (mut server, client) = UnixStream::pair()?;
+    let session = tokio::spawn(run_daemon_session(client, Arc::clone(&svc)));
+
+    let _ = accept_minimal_handshake(&mut server).await?;
+
+    // 1. Reactive state.publish on backend telemetry change.
+    backend.push_telemetry(PrinterTelemetry {
+        gcode_state: GcodeState::Running,
+        print_percent: Some(55),
+        ..PrinterTelemetry::default()
+    });
+    let reactive = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut server))
+        .await??
+        .ok_or("missing reactive state.publish frame")?;
+    assert_eq!(reactive["method"], json!("state.publish"));
+    assert_eq!(reactive["params"]["payload"]["state"], json!("printing"));
+    assert_eq!(reactive["params"]["payload"]["progress_pct"], json!(55));
+
+    // 2. Service error framing (`SCREAMING_SNAKE_CASE` INVALID_PARAMS).
+    write_json_frame(
+        &mut server,
+        &json!({
+            "type": "req",
+            "id": 2,
+            "method": "service.call",
+            "params": { "action": "set_speed", "arguments": { "speed": "warp9" } },
+        }),
+    )
+    .await?;
+    let err_res = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut server))
+        .await??
+        .ok_or("missing service.call error response")?;
+    assert_eq!(err_res["id"], json!(2));
+    assert_eq!(err_res["ok"], json!(false));
+    assert_eq!(err_res["error"]["code"], json!("INVALID_PARAMS"));
+
+    // 3. Unsupported inbound top-level RPC method -> METHOD_NOT_FOUND (unreachable via real owod).
+    write_json_frame(
+        &mut server,
+        &json!({
+            "type": "req",
+            "id": 4,
+            "method": "bogus.top_level_rpc",
+            "params": {},
+        }),
+    )
+    .await?;
+    let method_err = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut server))
+        .await??
+        .ok_or("missing top-level METHOD_NOT_FOUND response")?;
+    assert_eq!(method_err["id"], json!(4));
+    assert_eq!(method_err["ok"], json!(false));
+    assert_eq!(method_err["error"]["code"], json!("METHOD_NOT_FOUND"));
+
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(2), session).await???;
     Ok(())
 }
 

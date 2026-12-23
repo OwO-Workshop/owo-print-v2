@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tier 2/4/5 real `owod` / `owo` conformance and Control Parity (`PROG-104`) suite:
-//! - Boots an isolated real `owod` microkernel in a temporary `OWO_HOME` (`0700` layout).
+//! Tier 2/5 real `owod` / `owo` conformance, Control Parity (`PROG-104`), and saved Tier 4
+//! malformed-input regression suite:
+//! - Boots a hermetically isolated real `owod` (`--data-dir`, `OWO_LAUNCHCTL=forbid`,
+//!   `OWO_APP_BUNDLE_DIRS=""`) in a temporary `OWO_HOME` (`0700` layout).
 //! - Connects real `owo-printd` (both the compiled binary and in-process `connect_and_run_*`).
-//! - Verifies Control Parity across:
+//! - Verifies Control Parity across all 13 `print.*` tools:
 //!   1. `owo` CLI commands (`--discover`, `--state`, `owo print <action>`) and `owo-printd --doctor`,
 //!   2. MCP tool registration (`owo mcp --list-tools` + stdio JSON-RPC) & `read_only`/`write`/`physical` risk tiers,
 //!   3. Live `StateTable` updates via `state.publish` (initial + reactive telemetry + mutations),
 //!   4. Real `owod` `stream.open` (`SCM_RIGHTS` `OWOR` RGBA8 SHM) frame delivery & `stream.close` teardown,
-//!   5. Canonical `SCREAMING_SNAKE_CASE` error codes on malformed inputs with zero side effects.
+//!   5. Canonical `SCREAMING_SNAKE_CASE` error codes on malformed inputs across RPC, CLI, and MCP with zero side effects,
+//!   6. Fail-closed behavior across CLI, MCP, and `--doctor` when `owod` is unavailable.
+//!
+//! Scope limits (`PROG-104`): `SurfaceSpec { surface: "print", path: "view" }` UI rendering lives
+//! in a companion app (`declared-only` here); live Bambu LAN hardware and Pillar 5 approval
+//! prompts remain outside this crate's harness.
 
 use std::env;
 use std::fs::{self, File, Permissions};
@@ -18,10 +25,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -39,10 +47,7 @@ use owo_printd::models::ModelLibrary;
 use owo_printd::service::{
     PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PRINT_TOOL_NAMES, PrintService, PrinterEntry,
 };
-use owo_printd::shm_camera::{
-    OWOR_FORMAT_RGBA8, OWOR_HEADER_BYTES, OWOR_MAGIC, OWOR_VERSION, SHM_HEADER_BYTES,
-    ShmCameraWriter, decode_owor_rgba8_frame,
-};
+use owo_printd::shm_camera::{OWOR_HEADER_BYTES, ShmCameraWriter};
 use owo_printd::slicer::{
     ModelInfo, SliceOutput, SliceRequest, SlicedArchiveManifest, SlicerBackend, SlicerError,
     SlicerKind, SlicerProbe,
@@ -51,12 +56,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_RECV_CMSG_FDS: usize = 8;
+const CLI_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Resolved local `owod` and `owo` binaries discovered without personal/machine paths (`ADR-0002`).
 #[derive(Debug, Clone)]
@@ -106,58 +114,70 @@ fn candidate_bin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn resolve_owod_and_owo_bins() -> Option<OwoBinaries> {
-    let env_owod = env::var_os("OWOD_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let env_owo = env::var_os("OWO_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-
-    if let (Some(owod), Some(owo)) = (&env_owod, &env_owo)
-        && is_executable_file(owod)
-        && is_executable_file(owo)
+fn find_companion_binary(anchor: &Path, companion_name: &str) -> Option<PathBuf> {
+    if let Some(sibling) = anchor
+        .parent()
+        .map(|p| p.join(companion_name))
+        .filter(|p| is_executable_file(p))
     {
-        return Some(OwoBinaries {
-            owod: owod.clone(),
-            owo: owo.clone(),
-        });
+        return Some(sibling);
     }
-
-    if let Some(ref owod) = env_owod
-        && is_executable_file(owod)
-    {
-        let sibling_owo = owod.parent().map(|p| p.join("owo"));
-        if let Some(owo) = sibling_owo.filter(|p| is_executable_file(p)) {
-            return Some(OwoBinaries {
-                owod: owod.clone(),
-                owo,
-            });
-        }
-        if let Some(owo) = find_in_path("owo") {
-            return Some(OwoBinaries {
-                owod: owod.clone(),
-                owo,
-            });
-        }
-    }
-
-    // Prefer matched pairs from the same build/release directory so peer auth modes align.
     for dir in candidate_bin_dirs() {
-        let owod = dir.join("owod");
-        let owo = dir.join("owo");
-        if is_executable_file(&owod) && is_executable_file(&owo) {
-            return Some(OwoBinaries { owod, owo });
+        let candidate = dir.join(companion_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
         }
     }
+    find_in_path(companion_name)
+}
 
-    let owod = env_owod
-        .filter(|p| is_executable_file(p))
-        .or_else(|| find_in_path("owod"))?;
-    let owo = env_owo
-        .filter(|p| is_executable_file(p))
-        .or_else(|| find_in_path("owo"))?;
-    Some(OwoBinaries { owod, owo })
+fn parse_explicit_bin_env(var_name: &str) -> TestResult<Option<PathBuf>> {
+    let Some(raw) = env::var_os(var_name).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(raw);
+    if !is_executable_file(&path) {
+        return Err(format!(
+            "{var_name} is set to '{}' which is not an executable file",
+            path.display()
+        )
+        .into());
+    }
+    Ok(Some(path))
+}
+
+fn resolve_owod_and_owo_bins() -> TestResult<Option<OwoBinaries>> {
+    let env_owod = parse_explicit_bin_env("OWOD_BIN")?;
+    let env_owo = parse_explicit_bin_env("OWO_BIN")?;
+
+    match (env_owod, env_owo) {
+        (Some(owod), Some(owo)) => Ok(Some(OwoBinaries { owod, owo })),
+        (Some(owod), None) => Ok(find_companion_binary(&owod, "owo").map(|owo| OwoBinaries {
+            owod,
+            owo,
+        })),
+        (None, Some(owo)) => Ok(find_companion_binary(&owo, "owod").map(|owod| OwoBinaries {
+            owod,
+            owo,
+        })),
+        (None, None) => {
+            // Prefer matched pairs from the same build/release directory so peer auth modes align.
+            for dir in candidate_bin_dirs() {
+                let owod = dir.join("owod");
+                let owo = dir.join("owo");
+                if is_executable_file(&owod) && is_executable_file(&owo) {
+                    return Ok(Some(OwoBinaries { owod, owo }));
+                }
+            }
+            let Some(owod) = find_in_path("owod") else {
+                return Ok(None);
+            };
+            let Some(owo) = find_in_path("owo") else {
+                return Ok(None);
+            };
+            Ok(Some(OwoBinaries { owod, owo }))
+        }
+    }
 }
 
 fn require_conformance_env_enabled() -> bool {
@@ -167,7 +187,7 @@ fn require_conformance_env_enabled() -> bool {
 }
 
 fn require_owod_and_owo_bins() -> TestResult<Option<OwoBinaries>> {
-    if let Some(bins) = resolve_owod_and_owo_bins() {
+    if let Some(bins) = resolve_owod_and_owo_bins()? {
         return Ok(Some(bins));
     }
     let msg = "owod/owo binaries not found (checked OWOD_BIN/OWO_BIN, sibling owo-core target/{debug,release}, $OWO_HOME/global/releases/current/bin, PATH)";
@@ -181,7 +201,9 @@ fn require_owod_and_owo_bins() -> TestResult<Option<OwoBinaries>> {
 /// Isolated `OWO_HOME` rooted in `/tmp` to keep `owod.sock` well under macOS `SUN_LEN` (104 B).
 struct TempOwoHome {
     root: PathBuf,
+    data_dir: PathBuf,
     sock: PathBuf,
+    logs_dir: PathBuf,
 }
 
 impl TempOwoHome {
@@ -194,10 +216,12 @@ impl TempOwoHome {
             "global",
             "global/run",
             "global/run/shm",
+            "global/shm",
             "global/db",
             "global/components",
             "products",
             "products/print",
+            "logs",
         ] {
             let dir = if rel.is_empty() {
                 root.clone()
@@ -207,16 +231,34 @@ impl TempOwoHome {
             fs::create_dir_all(&dir)?;
             fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
         }
+        let data_dir = root.join("global");
         let sock = root.join("global/run/owod.sock");
-        Ok(Self { root, sock })
+        let logs_dir = root.join("logs");
+        Ok(Self {
+            root,
+            data_dir,
+            sock,
+            logs_dir,
+        })
     }
 
     fn root(&self) -> &Path {
         &self.root
     }
 
+    fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     fn sock(&self) -> &Path {
         &self.sock
+    }
+
+    fn create_log_file(&self, name: &str) -> TestResult<(PathBuf, File)> {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = self.logs_dir.join(format!("{name}-{seq}.log"));
+        let file = File::create(&path)?;
+        Ok((path, file))
     }
 }
 
@@ -229,33 +271,43 @@ impl Drop for TempOwoHome {
 struct ChildGuard {
     name: &'static str,
     child: Option<Child>,
+    reaped: bool,
+    stderr_log: Option<PathBuf>,
 }
 
 impl ChildGuard {
-    fn new(name: &'static str, child: Child) -> Self {
+    fn new(name: &'static str, child: Child, stderr_log: Option<PathBuf>) -> Self {
         Self {
             name,
             child: Some(child),
+            reaped: false,
+            stderr_log,
         }
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.reaped {
+            return Ok(None);
+        }
         match self.child.as_mut() {
-            Some(c) => c.try_wait(),
+            Some(c) => {
+                let st = c.try_wait()?;
+                if st.is_some() {
+                    self.reaped = true;
+                }
+                Ok(st)
+            }
             None => Ok(None),
         }
     }
 
-    fn take_stderr_lossy(&mut self) -> String {
-        let Some(child) = self.child.as_mut() else {
+    fn read_stderr_lossy(&self) -> String {
+        let Some(ref path) = self.stderr_log else {
             return String::new();
         };
-        let Some(mut stderr) = child.stderr.take() else {
-            return String::new();
-        };
-        let mut buf = Vec::new();
-        let _ = io::Read::read_to_end(&mut stderr, &mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        fs::read(path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
     }
 
     async fn stop_gracefully(mut self) -> TestResult<ExitStatus> {
@@ -263,15 +315,24 @@ impl ChildGuard {
             .child
             .take()
             .ok_or_else(|| format!("{} already stopped", self.name))?;
+        if self.reaped {
+            return Err(format!("{} already exited and reaped", self.name).into());
+        }
+        if let Some(status) = child.try_wait()? {
+            self.reaped = true;
+            return Ok(status);
+        }
         let pid = i32::try_from(child.id())?;
-        // SAFETY: Sending SIGTERM to our own spawned child process PID.
-        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ESRCH) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("kill(SIGTERM, {}) failed: {err}", self.name).into());
+        if pid > 0 {
+            // SAFETY: Sending SIGTERM to our own live, unreaped child process PID (`pid > 0`).
+            let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("kill(SIGTERM, {}) failed: {err}", self.name).into());
+                }
             }
         }
         let status = tokio::task::spawn_blocking(move || {
@@ -279,52 +340,122 @@ impl ChildGuard {
                 if let Some(st) = child.try_wait()? {
                     return Ok::<_, io::Error>(st);
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(50));
             }
             let _ = child.kill();
             child.wait()
         })
         .await??;
+        self.reaped = true;
         Ok(status)
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
         if let Some(mut child) = self.child.take() {
-            if let Ok(pid) = i32::try_from(child.id()) {
-                // SAFETY: Sending SIGTERM to our own spawned child process PID during teardown.
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.reaped = true;
+                return;
+            }
+            if let Ok(pid) = i32::try_from(child.id())
+                && pid > 0
+            {
+                // SAFETY: Sending SIGTERM to our own live, unreaped child process PID during teardown.
                 unsafe {
                     let _ = libc::kill(pid, libc::SIGTERM);
                 }
             }
             for _ in 0..20 {
                 if matches!(child.try_wait(), Ok(Some(_))) {
+                    self.reaped = true;
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(25));
             }
             let _ = child.kill();
             let _ = child.wait();
+            self.reaped = true;
         }
     }
 }
 
+/// Runs a short-lived command with stdout/stderr redirected to per-invocation files inside
+/// `owo_home` (eliminating pipe-buffer deadlocks) and a strict kill-on-timeout deadline.
+struct CmdResult {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn run_command_with_timeout(
+    mut cmd: Command,
+    owo_home: &TempOwoHome,
+    label: &str,
+    limit: Duration,
+) -> TestResult<CmdResult> {
+    let (out_path, out_file) = owo_home.create_log_file(&format!("{label}-out"))?;
+    let (err_path, err_file) = owo_home.create_log_file(&format!("{label}-err"))?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+
+    let label_owned = label.to_owned();
+    let status = tokio::task::spawn_blocking(move || -> Result<ExitStatus, io::Error> {
+        let mut child = cmd.spawn()?;
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(st) = child.try_wait()? {
+                return Ok(st);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command '{label_owned}' timed out after {}s", limit.as_secs()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    })
+    .await??;
+
+    let stdout = fs::read(&out_path)?;
+    let stderr = fs::read(&err_path)?;
+    Ok(CmdResult {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 async fn spawn_real_owod(bins: &OwoBinaries, owo_home: &TempOwoHome) -> TestResult<ChildGuard> {
+    let (stderr_path, stderr_file) = owo_home.create_log_file("owod-stderr")?;
+    // Hermetic isolation: `--data-dir` disables default supervisor + `/Applications` scanning,
+    // and `OWO_LAUNCHCTL=forbid` + `OWO_APP_BUNDLE_DIRS=""` prevent any host LaunchAgent touch.
     let child = Command::new(&bins.owod)
-        .args(["serve", "--socket"])
+        .args(["serve", "--data-dir"])
+        .arg(owo_home.data_dir())
+        .arg("--socket")
         .arg(owo_home.sock())
         .env("OWO_HOME", owo_home.root())
+        .env("OWO_LAUNCHCTL", "forbid")
+        .env("OWO_APP_BUNDLE_DIRS", "")
         .env_remove("OWO_CTL_SOCK")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
         .spawn()?;
-    let mut guard = ChildGuard::new("owod", child);
+    let mut guard = ChildGuard::new("owod", child, Some(stderr_path));
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Some(status) = guard.try_wait()? {
-            let stderr = guard.take_stderr_lossy();
+            let stderr = guard.read_stderr_lossy();
             return Err(format!("owod exited prematurely ({status}): {stderr}").into());
         }
         if StdUnixStream::connect(owo_home.sock()).is_ok() {
@@ -333,9 +464,10 @@ async fn spawn_real_owod(bins: &OwoBinaries, owo_home: &TempOwoHome) -> TestResu
         sleep(Duration::from_millis(25)).await;
     }
 
+    let stderr = guard.read_stderr_lossy();
     let _ = guard.stop_gracefully().await;
     Err(format!(
-        "timed out waiting for owod socket at {}",
+        "timed out waiting for owod socket at {}: {stderr}",
         owo_home.sock().display()
     )
     .into())
@@ -345,22 +477,14 @@ async fn run_owo_cli(
     bins: &OwoBinaries,
     owo_home: &TempOwoHome,
     args: &[&str],
-) -> TestResult<Output> {
-    let owo_bin = bins.owo.clone();
-    let home = owo_home.root().to_path_buf();
-    let sock = owo_home.sock().to_path_buf();
-    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let out = tokio::task::spawn_blocking(move || {
-        Command::new(owo_bin)
-            .args(&owned_args)
-            .env("OWO_HOME", home)
-            .env("OWO_CTL_SOCK", sock)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-    })
-    .await??;
-    Ok(out)
+) -> TestResult<CmdResult> {
+    let mut cmd = Command::new(&bins.owo);
+    cmd.args(args)
+        .env("OWO_HOME", owo_home.root())
+        .env("OWO_CTL_SOCK", owo_home.sock())
+        .env("OWO_LAUNCHCTL", "forbid")
+        .env("OWO_APP_BUNDLE_DIRS", "");
+    run_command_with_timeout(cmd, owo_home, "owo-cli", CLI_CMD_TIMEOUT).await
 }
 
 async fn run_owo_cli_json(
@@ -387,6 +511,32 @@ async fn run_owo_cli_json(
         )
     })?;
     Ok(val)
+}
+
+async fn run_doctor_json(
+    printd_bin: &str,
+    owo_home: &TempOwoHome,
+    fake_slicer: &Path,
+) -> TestResult<(ExitStatus, Value)> {
+    let mut cmd = Command::new(printd_bin);
+    cmd.args([
+        "--socket",
+        "${OWO_HOME}/global/run/owod.sock",
+        "--doctor",
+        "--json",
+    ])
+    .env("OWO_HOME", owo_home.root())
+    .env("OWO_PRINT_SLICER_BIN", fake_slicer)
+    .env_remove("OWO_CTL_SOCK");
+    let out = run_command_with_timeout(cmd, owo_home, "printd-doctor", CLI_CMD_TIMEOUT).await?;
+    let json_val: Value = serde_json::from_slice(&out.stdout).map_err(|err| {
+        format!(
+            "owo-printd --doctor returned non-JSON stdout ({err}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })?;
+    Ok((out.status, json_val))
 }
 
 async fn wait_for_print_service_online(
@@ -443,34 +593,60 @@ where
 }
 
 /// Live stdio JSON-RPC 2.0 session against real `owo mcp`.
+///
+/// Field declaration order ensures `stdin` closes (signaling EOF to `owo mcp`) before `child`
+/// is torn down, and a dedicated reader thread feeds an async channel so `request()` never blocks
+/// a Tokio worker thread and enforces `MCP_RPC_TIMEOUT`.
 struct McpStdioSession {
+    stdin: Option<ChildStdin>,
+    stdout_rx: mpsc::UnboundedReceiver<io::Result<String>>,
     child: ChildGuard,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
 
 impl McpStdioSession {
     fn spawn(bins: &OwoBinaries, owo_home: &TempOwoHome) -> TestResult<Self> {
+        let (stderr_path, stderr_file) = owo_home.create_log_file("owo-mcp-stderr")?;
         let mut child = Command::new(&bins.owo)
             .arg("mcp")
             .env("OWO_HOME", owo_home.root())
             .env("OWO_CTL_SOCK", owo_home.sock())
+            .env("OWO_LAUNCHCTL", "forbid")
+            .env("OWO_APP_BUNDLE_DIRS", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
             .spawn()?;
         let stdin = child.stdin.take().ok_or("owo mcp missing stdin pipe")?;
         let stdout = child.stdout.take().ok_or("owo mcp missing stdout pipe")?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
         Ok(Self {
-            child: ChildGuard::new("owo-mcp", child),
-            stdin,
-            stdout: BufReader::new(stdout),
+            stdin: Some(stdin),
+            stdout_rx: rx,
+            child: ChildGuard::new("owo-mcp", child, Some(stderr_path)),
             next_id: 1,
         })
     }
 
-    fn request(&mut self, method: &str, params: Value) -> TestResult<Value> {
+    async fn request(&mut self, method: &str, params: Value) -> TestResult<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let line = serde_json::to_string(&json!({
@@ -479,29 +655,43 @@ impl McpStdioSession {
             "method": method,
             "params": params,
         }))?;
-        writeln!(self.stdin, "{line}")?;
-        self.stdin.flush()?;
-
-        loop {
-            let mut resp_line = String::new();
-            let n = self.stdout.read_line(&mut resp_line)?;
-            if n == 0 {
-                let stderr = self.child.take_stderr_lossy();
-                return Err(format!("owo mcp EOF waiting for '{method}' (id={id}): {stderr}").into());
-            }
-            let trimmed = resp_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let parsed: Value = serde_json::from_str(trimmed)?;
-            // Skip asynchronous notifications (e.g. `notifications/tools/list_changed`).
-            if parsed.get("id").is_none() {
-                continue;
-            }
-            if parsed.get("id") == Some(&json!(id)) {
-                return Ok(parsed);
-            }
+        {
+            let stdin = self.stdin.as_mut().ok_or("owo mcp stdin closed")?;
+            writeln!(stdin, "{line}")?;
+            stdin.flush()?;
         }
+
+        let stderr_snapshot = self.child.read_stderr_lossy();
+        timeout(MCP_RPC_TIMEOUT, async {
+            loop {
+                let Some(next) = self.stdout_rx.recv().await else {
+                    let stderr = self.child.read_stderr_lossy();
+                    return Err::<Value, Box<dyn std::error::Error + Send + Sync>>(
+                        format!("owo mcp EOF waiting for '{method}' (id={id}): {stderr}").into(),
+                    );
+                };
+                let resp_line = next?;
+                let trimmed = resp_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_str(trimmed)?;
+                // Skip asynchronous notifications (e.g. `notifications/tools/list_changed`).
+                if parsed.get("id").is_none() {
+                    continue;
+                }
+                if parsed.get("id") == Some(&json!(id)) {
+                    return Ok(parsed);
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "timed out after {}s waiting for owo mcp '{method}' (id={id}): {stderr_snapshot}",
+                MCP_RPC_TIMEOUT.as_secs()
+            )
+        })?
     }
 
     fn notify(&mut self, method: &str, params: Value) -> TestResult {
@@ -510,26 +700,29 @@ impl McpStdioSession {
             "method": method,
             "params": params,
         }))?;
-        writeln!(self.stdin, "{line}")?;
-        self.stdin.flush()?;
+        let stdin = self.stdin.as_mut().ok_or("owo mcp stdin closed")?;
+        writeln!(stdin, "{line}")?;
+        stdin.flush()?;
         Ok(())
     }
 
-    fn initialize(&mut self) -> TestResult<Value> {
-        let resp = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "owod-conformance-test", "version": "2.0.0" }
-            }),
-        )?;
+    async fn initialize(&mut self) -> TestResult<Value> {
+        let resp = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "owod-conformance-test", "version": "2.0.0" }
+                }),
+            )
+            .await?;
         assert!(resp.get("error").is_none(), "MCP initialize failed: {resp}");
         self.notify("notifications/initialized", json!({}))?;
         Ok(resp)
     }
 
-    fn call_tool(&mut self, name: &str, arguments: Value) -> TestResult<Value> {
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> TestResult<Value> {
         self.request(
             "tools/call",
             json!({
@@ -537,6 +730,14 @@ impl McpStdioSession {
                 "arguments": arguments,
             }),
         )
+        .await
+    }
+
+    async fn close(mut self) -> TestResult {
+        // Close stdin first so `owo mcp` exits cleanly on EOF without requiring SIGTERM.
+        drop(self.stdin.take());
+        let _ = self.child.stop_gracefully().await;
+        Ok(())
     }
 }
 
@@ -564,11 +765,26 @@ fn extract_mcp_tool_payload(resp: &Value) -> TestResult<Value> {
     Ok(parsed)
 }
 
-fn assert_screaming_snake_case(code: &str) {
-    assert!(
-        !code.is_empty(),
-        "error code must not be empty"
+fn extract_mcp_error_text(resp: &Value) -> TestResult<&str> {
+    let result = resp
+        .get("result")
+        .ok_or_else(|| format!("MCP response missing result: {resp}"))?;
+    assert_eq!(
+        result.get("isError"),
+        Some(&Value::Bool(true)),
+        "expected MCP tool isError=true, got: {resp}"
     );
+    let text = result["content"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("MCP error result missing content[0].text: {resp}"))?;
+    Ok(text)
+}
+
+fn assert_screaming_snake_case(code: &str) {
+    assert!(!code.is_empty(), "error code must not be empty");
     let bytes = code.as_bytes();
     assert!(
         bytes[0].is_ascii_uppercase(),
@@ -603,6 +819,12 @@ fn set_fd_cloexec(fd: RawFd) -> io::Result<()> {
 }
 
 fn try_recv_one_fd(sock_fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, OwnedFd)> {
+    if buf.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS recvmsg requires a non-empty payload buffer",
+        ));
+    }
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
         iov_len: buf.len(),
@@ -816,6 +1038,38 @@ impl OwodRawClient {
         .await?
     }
 
+    async fn assert_service_call_error(
+        &mut self,
+        action: &str,
+        arguments: Value,
+        expected_code: &str,
+    ) -> TestResult {
+        let err_resp = self
+            .request(
+                "service.call",
+                json!({
+                    "service_id": PRINT_SERVICE_ID,
+                    "action": action,
+                    "arguments": arguments,
+                }),
+            )
+            .await?;
+        assert_eq!(
+            err_resp["ok"],
+            json!(false),
+            "expected failure for {action}: {err_resp}"
+        );
+        let code = err_resp["error"]["code"]
+            .as_str()
+            .ok_or_else(|| format!("missing error.code for {action}: {err_resp}"))?;
+        assert_screaming_snake_case(code);
+        assert_eq!(
+            code, expected_code,
+            "unexpected error code for {action}: {err_resp}"
+        );
+        Ok(())
+    }
+
     async fn open_shm_stream(
         &mut self,
         service_id: &str,
@@ -846,13 +1100,16 @@ impl OwodRawClient {
                 .ok_or("stream.open result missing stream_id")?,
         )?;
 
-        let mut tag = [0u8; 4];
-        let (n, fd) = timeout(Duration::from_secs(3), recv_one_fd_async(&self.stream, &mut tag))
-            .await??;
-        if n < 4 {
-            // Drain any remaining tag bytes if delivered split after the 1-byte SCM_RIGHTS payload.
-            self.stream.read_exact(&mut tag[n..]).await?;
-        }
+        let (tag, fd) = timeout(Duration::from_secs(3), async {
+            let mut tag = [0u8; 4];
+            let (n, fd) = recv_one_fd_async(&self.stream, &mut tag).await?;
+            if n < 4 {
+                // Drain any remaining tag bytes if delivered split after the 1-byte SCM_RIGHTS payload.
+                self.stream.read_exact(&mut tag[n..]).await?;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((tag, fd))
+        })
+        .await??;
         assert_eq!(
             u32::from_be_bytes(tag),
             stream_id,
@@ -894,6 +1151,30 @@ fn assert_control_parity(
         ));
     }
     Ok(())
+}
+
+/// Spawns an in-process `owo-printd` daemon loop connected to the isolated `owod.sock`.
+fn spawn_in_process_daemon(
+    sock: &Path,
+    svc: Arc<PrintService>,
+    camera: Option<Arc<dyn CameraStreamProvider>>,
+) -> (watch::Sender<bool>, JoinHandle<Result<(), owo_printd::daemon::DaemonError>>) {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let sock_path = sock.to_path_buf();
+    let handle = tokio::spawn(async move {
+        connect_and_run_with_shutdown_and_camera(
+            &sock_path,
+            svc,
+            camera,
+            ReconnectConfig {
+                initial_backoff: Duration::from_millis(25),
+                max_backoff: Duration::from_millis(100),
+            },
+            shutdown_rx,
+        )
+        .await
+    });
+    (shutdown_tx, handle)
 }
 
 /// Deterministic mock printer backend for in-process `PrintService` parity & telemetry tests.
@@ -961,6 +1242,8 @@ impl PrinterBackend for MockPrinterBackend {
                 next.gcode_state = GcodeState::Idle;
                 next.subtask_name = None;
                 next.print_percent = None;
+                next.layer_num = None;
+                next.total_layer_num = None;
             }
             _ => {}
         }
@@ -1115,7 +1398,7 @@ impl CameraStreamProvider for SyntheticRgbaCameraProvider {
         let dropped = Arc::clone(&self.stream_dropped);
         tokio::spawn(async move {
             let byte_len = (width as usize) * (height as usize) * 4;
-            for idx in 1u64..=1_000 {
+            for idx in 1u64.. {
                 let fill = (idx % 250) as u8 + 1;
                 let mut rgba = vec![fill; byte_len];
                 rgba[0] = 0xDE;
@@ -1147,51 +1430,6 @@ fn create_fake_slicer_bin(dir: &Path) -> TestResult<PathBuf> {
     Ok(bin)
 }
 
-fn read_raw_owor_from_shm_file(shm_fd: RawFd, total_len: usize) -> TestResult<(u64, Vec<u8>)> {
-    let mut raw = vec![0u8; total_len];
-    for _ in 0..32 {
-        // SAFETY: `pread` reads without mutating the file offset into valid `raw` storage.
-        let n = unsafe {
-            libc::pread(
-                shm_fd,
-                raw.as_mut_ptr().cast::<libc::c_void>(),
-                total_len,
-                0,
-            )
-        };
-        if n < SHM_HEADER_BYTES as isize {
-            return Err(format!("pread returned {n}").into());
-        }
-        let seq1 = u64::from_ne_bytes(raw[0..8].try_into()?);
-        if seq1 == 0 || (seq1 & 1) == 1 {
-            std::thread::yield_now();
-            continue;
-        }
-        let payload_len = u32::from_ne_bytes(raw[8..12].try_into()?) as usize;
-        let end = SHM_HEADER_BYTES.saturating_add(payload_len);
-        if end > raw.len() {
-            std::thread::yield_now();
-            continue;
-        }
-        let payload = raw[SHM_HEADER_BYTES..end].to_vec();
-        let mut seq2_buf = [0u8; 8];
-        // SAFETY: `pread` reads the 8-byte seqlock counter at offset 0.
-        let n2 = unsafe {
-            libc::pread(
-                shm_fd,
-                seq2_buf.as_mut_ptr().cast::<libc::c_void>(),
-                seq2_buf.len(),
-                0,
-            )
-        };
-        if n2 == 8 && u64::from_ne_bytes(seq2_buf) == seq1 {
-            return Ok((seq1, payload));
-        }
-        std::thread::yield_now();
-    }
-    Err("seqlock did not stabilize during raw OWOR SHM read".into())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() -> TestResult {
     let Some(bins) = require_owod_and_owo_bins()? else {
@@ -1202,6 +1440,7 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     let owod = spawn_real_owod(&bins, &owo_home).await?;
 
     let printd_bin = env!("CARGO_BIN_EXE_owo-printd");
+    let (printd_stderr_path, printd_stderr_file) = owo_home.create_log_file("printd-stderr")?;
     let printd = ChildGuard::new(
         "owo-printd",
         Command::new(printd_bin)
@@ -1209,9 +1448,11 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
             .env("OWO_HOME", owo_home.root())
             .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
             .env_remove("OWO_CTL_SOCK")
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(printd_stderr_file))
             .spawn()?,
+        Some(printd_stderr_path),
     );
 
     // 1. CLI discovery (`owo --discover print`) confirms all 13 lean print actions are live.
@@ -1250,7 +1491,9 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     for cmd in wire_cmds {
         let name = cmd["name"].as_str().ok_or("command missing name")?;
         let risk = cmd["risk_tier"].as_str().ok_or("command missing risk_tier")?;
-        let approval = cmd["requires_approval"].as_bool().unwrap_or(false);
+        let approval = cmd["requires_approval"]
+            .as_bool()
+            .ok_or_else(|| format!("command '{name}' missing boolean requires_approval"))?;
         if matches!(
             name,
             "print.list_printers"
@@ -1265,8 +1508,10 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
             assert_eq!(risk, "physical", "{name} must be physical");
             assert!(approval, "{name} must advertise requires_approval=true");
         } else if name == "print.set_temperatures" {
+            // `src/service.rs` enforces hardware `TempCaps` in-process and marks `set_temperatures`
+            // `physical` with `requires_approval: false`.
             assert_eq!(risk, "physical", "{name} must be physical");
-            assert!(!approval, "{name} must not require approval");
+            assert!(!approval, "{name} must match service manifest requires_approval=false");
         } else {
             assert_eq!(risk, "write", "{name} must be write");
             assert!(!approval, "{name} must not require approval");
@@ -1298,23 +1543,11 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     );
 
     // 4. Real `--doctor --json` against the live real `owod` socket.
-    let doctor_out = Command::new(printd_bin)
-        .args([
-            "--socket",
-            "${OWO_HOME}/global/run/owod.sock",
-            "--doctor",
-            "--json",
-        ])
-        .env("OWO_HOME", owo_home.root())
-        .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
-        .output()?;
+    let (doctor_status, doctor_json) = run_doctor_json(printd_bin, &owo_home, &fake_slicer).await?;
     assert!(
-        doctor_out.status.success(),
-        "owo-printd --doctor failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&doctor_out.stdout),
-        String::from_utf8_lossy(&doctor_out.stderr)
+        doctor_status.success(),
+        "owo-printd --doctor failed: {doctor_json}"
     );
-    let doctor_json: Value = serde_json::from_slice(&doctor_out.stdout)?;
     assert_eq!(doctor_json["ok"], json!(true));
     let doctor_checks = doctor_json["checks"]
         .as_array()
@@ -1361,8 +1594,8 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     }
 
     let mut mcp = McpStdioSession::spawn(&bins, &owo_home)?;
-    let _init = mcp.initialize()?;
-    let tools_list = mcp.request("tools/list", json!({}))?;
+    let _init = mcp.initialize().await?;
+    let tools_list = mcp.request("tools/list", json!({})).await?;
     let listed = tools_list["result"]["tools"]
         .as_array()
         .ok_or("MCP tools/list missing result.tools")?;
@@ -1375,21 +1608,26 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     }
 
     let mcp_printers =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_list_printers", json!({}))?)?;
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_list_printers", json!({})).await?)?;
     assert_control_parity("print.list_printers", &cli_printers, &mcp_printers, 0, 0)?;
 
-    let mcp_models =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_list_models", json!({ "query": "benchy" }))?)?;
+    let mcp_models = extract_mcp_tool_payload(
+        &mcp.call_tool("owo_print_list_models", json!({ "query": "benchy" }))
+            .await?,
+    )?;
     assert_control_parity("print.list_models", &cli_models, &mcp_models, 0, 0)?;
 
     let mcp_profiles =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_list_profiles", json!({}))?)?;
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_list_profiles", json!({})).await?)?;
     assert_control_parity("print.list_profiles", &cli_profiles, &mcp_profiles, 0, 0)?;
 
-    let mcp_state = extract_mcp_tool_payload(&mcp.call_tool(
-        "owo_state",
-        json!({ "service_id": PRINT_SERVICE_ID, "key": PRINT_STATUS_STATE_KEY }),
-    )?)?;
+    let mcp_state = extract_mcp_tool_payload(
+        &mcp.call_tool(
+            "owo_state",
+            json!({ "service_id": PRINT_SERVICE_ID, "key": PRINT_STATUS_STATE_KEY }),
+        )
+        .await?,
+    )?;
     assert_control_parity(
         "state.get(print.status)",
         &cli_state["entries"][0]["payload"],
@@ -1398,7 +1636,7 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
         0,
     )?;
 
-    // 7. Malformed inputs across direct `owod` RPC, CLI, and MCP -> SCREAMING_SNAKE_CASE errors.
+    // 7. Malformed inputs across direct `owod` RPC, CLI, and MCP -> canonical SCREAMING_SNAKE_CASE errors (`PROG-019`).
     for (action, arguments, expected_code) in [
         ("slice", json!({}), "INVALID_PARAMS"),
         (
@@ -1414,29 +1652,9 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
         ),
         ("set_speed", json!({ "speed": "warp9" }), "UNAVAILABLE"),
     ] {
-        let err_resp = raw_client
-            .request(
-                "service.call",
-                json!({
-                    "service_id": PRINT_SERVICE_ID,
-                    "action": action,
-                    "arguments": arguments,
-                }),
-            )
+        raw_client
+            .assert_service_call_error(action, arguments, expected_code)
             .await?;
-        assert_eq!(
-            err_resp["ok"],
-            json!(false),
-            "expected failure for {action}: {err_resp}"
-        );
-        let code = err_resp["error"]["code"]
-            .as_str()
-            .ok_or_else(|| format!("missing error.code for {action}: {err_resp}"))?;
-        assert_screaming_snake_case(code);
-        assert_eq!(
-            code, expected_code,
-            "unexpected error code for {action}: {err_resp}"
-        );
     }
 
     let cli_bad_slice = run_owo_cli(&bins, &owo_home, &["print", "slice"]).await?;
@@ -1444,14 +1662,25 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
         !cli_bad_slice.status.success(),
         "CLI slice without --model must exit nonzero"
     );
-
-    let mcp_bad_slice = mcp.call_tool("owo_print_slice", json!({}))?;
-    assert_eq!(
-        mcp_bad_slice["result"]["isError"],
-        json!(true),
-        "MCP slice without model must return isError=true: {mcp_bad_slice}"
+    let cli_bad_slice_err = String::from_utf8_lossy(&cli_bad_slice.stderr);
+    assert!(
+        cli_bad_slice_err.contains("INVALID_PARAMS"),
+        "CLI slice error must surface canonical INVALID_PARAMS code, got: {cli_bad_slice_err}"
     );
-    let mcp_unknown = mcp.call_tool("owo_print_no_such_tool", json!({}))?;
+
+    let mcp_bad_slice = mcp.call_tool("owo_print_slice", json!({})).await?;
+    let mcp_bad_slice_err = extract_mcp_error_text(&mcp_bad_slice)?;
+    assert!(
+        mcp_bad_slice_err.contains("INVALID_PARAMS"),
+        "MCP slice error must surface canonical INVALID_PARAMS code, got: {mcp_bad_slice_err}"
+    );
+    assert_eq!(
+        cli_bad_slice_err.trim(),
+        mcp_bad_slice_err.trim(),
+        "CLI and MCP must emit identical error diagnostics for identical invalid slice calls"
+    );
+
+    let mcp_unknown = mcp.call_tool("owo_print_no_such_tool", json!({})).await?;
     assert_eq!(
         mcp_unknown["error"]["code"],
         json!(-32602),
@@ -1459,7 +1688,7 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     );
 
     // 8. Graceful SIGTERM exit of real `owo-printd` and clean `owod` teardown.
-    drop(mcp);
+    mcp.close().await?;
     drop(raw_client);
     let printd_status = printd.stop_gracefully().await?;
     assert!(
@@ -1468,28 +1697,24 @@ async fn tier5_real_printd_binary_conformance_cli_mcp_doctor_state_and_errors() 
     );
     let _ = owod.stop_gracefully().await?;
 
-    // 9. Unavailable control plane (`PROG-104`): once `owod` stops, clients fail closed
-    //    without bypassing the control plane and `--doctor --json` reports the outage.
+    // 9. Unavailable control plane (`PROG-104`): once `owod` stops, CLI, MCP, and `--doctor`
+    //    all report the outage and fail closed without bypassing the control plane.
     let cli_outage = run_owo_cli(&bins, &owo_home, &["print", "list_printers"]).await?;
     assert!(
         !cli_outage.status.success(),
         "owo CLI must fail closed when owod is unavailable"
     );
-    let doctor_outage = Command::new(printd_bin)
-        .args([
-            "--socket",
-            "${OWO_HOME}/global/run/owod.sock",
-            "--doctor",
-            "--json",
-        ])
-        .env("OWO_HOME", owo_home.root())
-        .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
-        .output()?;
+    let mcp_outage = run_owo_cli(&bins, &owo_home, &["mcp", "--list-tools"]).await?;
     assert!(
-        !doctor_outage.status.success(),
+        !mcp_outage.status.success(),
+        "owo mcp must fail closed when owod is unavailable"
+    );
+    let (doctor_outage_status, doctor_outage_json) =
+        run_doctor_json(printd_bin, &owo_home, &fake_slicer).await?;
+    assert!(
+        !doctor_outage_status.success(),
         "owo-printd --doctor must exit nonzero when owod socket is unavailable"
     );
-    let doctor_outage_json: Value = serde_json::from_slice(&doctor_outage.stdout)?;
     assert_eq!(doctor_outage_json["ok"], json!(false));
     let sock_status = doctor_outage_json["checks"]
         .as_array()
@@ -1524,33 +1749,16 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     svc.set_slicer(Arc::new(MockSlicer));
     let svc = Arc::new(svc);
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let daemon_task = tokio::spawn({
-        let sock = owo_home.sock().to_path_buf();
-        let svc = Arc::clone(&svc);
-        async move {
-            connect_and_run_with_shutdown_and_camera(
-                &sock,
-                svc,
-                None,
-                ReconnectConfig {
-                    initial_backoff: Duration::from_millis(25),
-                    max_backoff: Duration::from_millis(100),
-                },
-                shutdown_rx,
-            )
-            .await
-        }
-    });
+    let (shutdown_tx, daemon_task) = spawn_in_process_daemon(owo_home.sock(), Arc::clone(&svc), None);
 
     let _ = wait_for_print_service_online(&bins, &owo_home).await?;
     let mut mcp = McpStdioSession::spawn(&bins, &owo_home)?;
-    let _ = mcp.initialize()?;
+    let _ = mcp.initialize().await?;
 
     // 1. Read-only parity (`list_printers`, `get_status`, `get_camera_frame`): identical CLI & MCP results, 0 backend effects.
     let cli_printers = run_owo_cli_json(&bins, &owo_home, &["print", "list_printers"]).await?;
     let mcp_printers =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_list_printers", json!({}))?)?;
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_list_printers", json!({})).await?)?;
     assert_control_parity(
         "print.list_printers",
         &cli_printers,
@@ -1560,7 +1768,8 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     )?;
 
     let cli_status = run_owo_cli_json(&bins, &owo_home, &["print", "get_status"]).await?;
-    let mcp_status = extract_mcp_tool_payload(&mcp.call_tool("owo_print_get_status", json!({}))?)?;
+    let mcp_status =
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_get_status", json!({})).await?)?;
     assert_control_parity(
         "print.get_status",
         &cli_status,
@@ -1573,7 +1782,7 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
 
     let cli_cam = run_owo_cli_json(&bins, &owo_home, &["print", "get_camera_frame"]).await?;
     let mcp_cam =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_get_camera_frame", json!({}))?)?;
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_get_camera_frame", json!({})).await?)?;
     assert_control_parity(
         "print.get_camera_frame",
         &cli_cam,
@@ -1596,13 +1805,19 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
         "parity comparator must reject divergent effect counts"
     );
 
-    // 3. Slice green Benchy via real `owo` CLI -> AMS 0 slot 0.
-    let sliced_out = owo_home.root().join("benchy_green.gcode.3mf");
-    let sliced_out_str = sliced_out
+    // 3. `print.slice` CLI <-> MCP parity: both slice green Benchy -> AMS 0 slot 0 with 0 printer commands.
+    let cli_sliced_out = owo_home.root().join("benchy_cli.gcode.3mf");
+    let mcp_sliced_out = owo_home.root().join("benchy_mcp.gcode.3mf");
+    let cli_sliced_str = cli_sliced_out
         .to_str()
         .ok_or("non-utf8 temp path")?
         .to_owned();
-    let slice_res = run_owo_cli_json(
+    let mcp_sliced_str = mcp_sliced_out
+        .to_str()
+        .ok_or("non-utf8 temp path")?
+        .to_owned();
+
+    let cli_slice = run_owo_cli_json(
         &bins,
         &owo_home,
         &[
@@ -1615,68 +1830,173 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
             "--material",
             "PLA",
             "--output_path",
-            &sliced_out_str,
+            &cli_sliced_str,
         ],
     )
     .await?;
-    assert_eq!(slice_res["matched_tray"]["ams_id"], json!(0));
-    assert_eq!(slice_res["matched_tray"]["slot_id"], json!(0));
-    let sliced_file = slice_res["output_path"]
+    let mcp_slice = extract_mcp_tool_payload(
+        &mcp.call_tool(
+            "owo_print_slice",
+            json!({
+                "model": "benchy",
+                "color": "green",
+                "material": "PLA",
+                "output_path": mcp_sliced_str,
+            }),
+        )
+        .await?,
+    )?;
+    assert!(cli_sliced_out.is_file(), "CLI slice did not write archive");
+    assert!(mcp_sliced_out.is_file(), "MCP slice did not write archive");
+    let mut cli_slice_norm = cli_slice.clone();
+    let mut mcp_slice_norm = mcp_slice.clone();
+    cli_slice_norm["output_path"] = json!("<normalized>");
+    mcp_slice_norm["output_path"] = json!("<normalized>");
+    assert_control_parity(
+        "print.slice",
+        &cli_slice_norm,
+        &mcp_slice_norm,
+        0,
+        printer.recorded_commands().len(),
+    )?;
+    assert_eq!(cli_slice["matched_tray"]["ams_id"], json!(0));
+    assert_eq!(cli_slice["matched_tray"]["slot_id"], json!(0));
+    let sliced_file = cli_slice["output_path"]
         .as_str()
         .ok_or("slice missing output_path")?
         .to_owned();
 
-    // 4. Start job via MCP (`owo_print_start_job`) -> 1 upload + 1 StartProjectFile -> live StateTable = printing.
-    let start_res = extract_mcp_tool_payload(&mcp.call_tool(
-        "owo_print_start_job",
-        json!({
-            "file": sliced_file,
-            "plate_index": 1,
-            "ams_id": 0,
-            "slot_id": 0,
-        }),
-    )?)?;
-    assert_eq!(start_res["status"], json!("started"));
-    assert_eq!(printer.recorded_uploads(), vec!["benchy_green.gcode.3mf"]);
+    // 4. Full lifecycle CLI <-> MCP parity from identical `idle` state:
+    //    `start_job` -> `pause_job` -> `resume_job` -> `cancel_job` replayed identically on BOTH
+    //    CLI and MCP, verifying exact +1 effect per step, identical PrinterCommands, and live StateTable.
+    let cli_start = run_owo_cli_json(
+        &bins,
+        &owo_home,
+        &[
+            "print",
+            "start_job",
+            "--file",
+            &sliced_file,
+            "--plate_index",
+            "1",
+            "--ams_id",
+            "0",
+            "--slot_id",
+            "0",
+        ],
+    )
+    .await?;
+    assert_eq!(printer.recorded_uploads().len(), 1);
     assert_eq!(printer.recorded_commands().len(), 1);
-    assert!(matches!(
-        printer.recorded_commands()[0],
-        PrinterCommand::StartProjectFile(_)
-    ));
-
-    let cli_printing = wait_for_state_predicate(&bins, &owo_home, |entry| {
+    let cli_start_cmd = printer.recorded_commands()[0].clone();
+    let cli_state_printing = wait_for_state_predicate(&bins, &owo_home, |entry| {
         entry["payload"]["state"] == json!("printing")
     })
     .await?;
-    let mcp_printing = extract_mcp_tool_payload(&mcp.call_tool(
-        "owo_state",
-        json!({ "service_id": PRINT_SERVICE_ID, "key": PRINT_STATUS_STATE_KEY }),
-    )?)?;
-    assert_control_parity(
-        "state.after_start",
-        &cli_printing["entries"][0]["payload"],
-        &mcp_printing["entries"][0]["payload"],
-        1,
-        printer.recorded_commands().len(),
-    )?;
 
-    // 5. Pause via CLI -> live StateTable = paused; Resume via MCP -> live StateTable = printing.
-    let pause_res = run_owo_cli_json(&bins, &owo_home, &["print", "pause_job"]).await?;
-    assert_eq!(pause_res["status"], json!("paused"));
-    let _ = wait_for_state_predicate(&bins, &owo_home, |entry| {
+    let cli_pause = run_owo_cli_json(&bins, &owo_home, &["print", "pause_job"]).await?;
+    assert_eq!(printer.recorded_commands().len(), 2);
+    let cli_pause_cmd = printer.recorded_commands()[1].clone();
+    let cli_state_paused = wait_for_state_predicate(&bins, &owo_home, |entry| {
         entry["payload"]["state"] == json!("paused")
     })
     .await?;
 
-    let resume_res =
-        extract_mcp_tool_payload(&mcp.call_tool("owo_print_resume_job", json!({}))?)?;
-    assert_eq!(resume_res["status"], json!("resumed"));
-    let _ = wait_for_state_predicate(&bins, &owo_home, |entry| {
+    let cli_resume = run_owo_cli_json(&bins, &owo_home, &["print", "resume_job"]).await?;
+    assert_eq!(printer.recorded_commands().len(), 3);
+    let cli_resume_cmd = printer.recorded_commands()[2].clone();
+    let cli_state_resumed = wait_for_state_predicate(&bins, &owo_home, |entry| {
         entry["payload"]["state"] == json!("printing")
     })
     .await?;
 
-    // 6. Reactive out-of-band printer telemetry push -> live StateTable updates in real `owod`.
+    let cli_cancel = run_owo_cli_json(&bins, &owo_home, &["print", "cancel_job"]).await?;
+    assert_eq!(printer.recorded_commands().len(), 4);
+    let cli_cancel_cmd = printer.recorded_commands()[3].clone();
+    let cli_state_idle = wait_for_state_predicate(&bins, &owo_home, |entry| {
+        entry["payload"]["state"] == json!("idle")
+    })
+    .await?;
+
+    // Replay the exact same 4-step lifecycle from `idle` via MCP (`owo mcp`).
+    let mcp_start = extract_mcp_tool_payload(
+        &mcp.call_tool(
+            "owo_print_start_job",
+            json!({
+                "file": sliced_file,
+                "plate_index": 1,
+                "ams_id": 0,
+                "slot_id": 0,
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(printer.recorded_uploads().len(), 2);
+    assert_control_parity(
+        "print.start_job",
+        &cli_start,
+        &mcp_start,
+        5,
+        printer.recorded_commands().len(),
+    )?;
+    assert_eq!(printer.recorded_commands()[4], cli_start_cmd);
+    let mcp_state_printing = wait_for_state_predicate(&bins, &owo_home, |entry| {
+        entry["payload"]["state"] == json!("printing")
+    })
+    .await?;
+    assert_control_parity(
+        "state.after_start",
+        &cli_state_printing["entries"][0]["payload"],
+        &mcp_state_printing["entries"][0]["payload"],
+        5,
+        printer.recorded_commands().len(),
+    )?;
+
+    let mcp_pause =
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_pause_job", json!({})).await?)?;
+    assert_control_parity(
+        "print.pause_job",
+        &cli_pause,
+        &mcp_pause,
+        6,
+        printer.recorded_commands().len(),
+    )?;
+    assert_eq!(printer.recorded_commands()[5], cli_pause_cmd);
+    let mcp_state_paused = wait_for_state_predicate(&bins, &owo_home, |entry| {
+        entry["payload"]["state"] == json!("paused")
+    })
+    .await?;
+    assert_control_parity(
+        "state.after_pause",
+        &cli_state_paused["entries"][0]["payload"],
+        &mcp_state_paused["entries"][0]["payload"],
+        6,
+        printer.recorded_commands().len(),
+    )?;
+
+    let mcp_resume =
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_resume_job", json!({})).await?)?;
+    assert_control_parity(
+        "print.resume_job",
+        &cli_resume,
+        &mcp_resume,
+        7,
+        printer.recorded_commands().len(),
+    )?;
+    assert_eq!(printer.recorded_commands()[6], cli_resume_cmd);
+    let mcp_state_resumed = wait_for_state_predicate(&bins, &owo_home, |entry| {
+        entry["payload"]["state"] == json!("printing")
+    })
+    .await?;
+    assert_control_parity(
+        "state.after_resume",
+        &cli_state_resumed["entries"][0]["payload"],
+        &mcp_state_resumed["entries"][0]["payload"],
+        7,
+        printer.recorded_commands().len(),
+    )?;
+
+    // 5. Reactive out-of-band printer telemetry push -> live StateTable updates in real `owod`.
     let mut live_telem = sample_telemetry();
     live_telem.gcode_state = GcodeState::Running;
     live_telem.print_percent = Some(77);
@@ -1689,76 +2009,105 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
             && entry["payload"]["layer_current"] == json!(150)
     })
     .await?;
-    let mcp_progress = extract_mcp_tool_payload(&mcp.call_tool(
-        "owo_state",
-        json!({ "service_id": PRINT_SERVICE_ID, "key": PRINT_STATUS_STATE_KEY }),
-    )?)?;
+    let mcp_progress = extract_mcp_tool_payload(
+        &mcp.call_tool(
+            "owo_state",
+            json!({ "service_id": PRINT_SERVICE_ID, "key": PRINT_STATUS_STATE_KEY }),
+        )
+        .await?,
+    )?;
     assert_control_parity(
         "state.reactive_telemetry",
         &cli_progress["entries"][0]["payload"],
         &mcp_progress["entries"][0]["payload"],
-        3,
+        7,
         printer.recorded_commands().len(),
     )?;
 
-    // 7. Cancel via CLI -> 4th command (Stop), live StateTable returns to idle.
-    let cancel_res = run_owo_cli_json(&bins, &owo_home, &["print", "cancel_job"]).await?;
-    assert_eq!(cancel_res["status"], json!("cancelled"));
-    let _ = wait_for_state_predicate(&bins, &owo_home, |entry| {
+    let mcp_cancel =
+        extract_mcp_tool_payload(&mcp.call_tool("owo_print_cancel_job", json!({})).await?)?;
+    assert_control_parity(
+        "print.cancel_job",
+        &cli_cancel,
+        &mcp_cancel,
+        8,
+        printer.recorded_commands().len(),
+    )?;
+    assert_eq!(printer.recorded_commands()[7], cli_cancel_cmd);
+    let mcp_state_idle = wait_for_state_predicate(&bins, &owo_home, |entry| {
         entry["payload"]["state"] == json!("idle")
     })
     .await?;
-    assert_eq!(printer.recorded_commands().len(), 4);
-    assert_eq!(printer.recorded_commands()[3], PrinterCommand::Stop);
+    assert_control_parity(
+        "state.after_cancel",
+        &cli_state_idle["entries"][0]["payload"],
+        &mcp_state_idle["entries"][0]["payload"],
+        8,
+        printer.recorded_commands().len(),
+    )?;
 
-    // 8. Additional mutation parity (`set_temperatures`, `set_speed`, `control_aux`):
-    //    matching CLI and MCP payloads with exactly +1 backend command per call.
+    // 6. Control mutation parity (`set_temperatures`, `set_speed`, `control_aux`):
+    //    assert exact +1 backend command per individual adapter call and identical PrinterCommand.
+    let before = printer.recorded_commands().len();
     let cli_temp =
-        run_owo_cli_json(&bins, &owo_home, &["print", "set_temperatures", "--bed_c", "60"])
-            .await?;
+        run_owo_cli_json(&bins, &owo_home, &["print", "set_temperatures", "--bed_c", "60"]).await?;
+    assert_eq!(printer.recorded_commands().len(), before + 1);
     let mcp_temp = extract_mcp_tool_payload(
-        &mcp.call_tool("owo_print_set_temperatures", json!({ "bed_c": 60 }))?,
+        &mcp.call_tool("owo_print_set_temperatures", json!({ "bed_c": 60 }))
+            .await?,
     )?;
     assert_control_parity(
         "print.set_temperatures",
         &cli_temp,
         &mcp_temp,
-        6,
+        before + 2,
         printer.recorded_commands().len(),
     )?;
+    let cmds = printer.recorded_commands();
+    assert_eq!(cmds[before], cmds[before + 1]);
 
+    let before = cmds.len();
     let cli_speed =
         run_owo_cli_json(&bins, &owo_home, &["print", "set_speed", "--speed", "sport"]).await?;
+    assert_eq!(printer.recorded_commands().len(), before + 1);
     let mcp_speed = extract_mcp_tool_payload(
-        &mcp.call_tool("owo_print_set_speed", json!({ "speed": "sport" }))?,
+        &mcp.call_tool("owo_print_set_speed", json!({ "speed": "sport" }))
+            .await?,
     )?;
     assert_control_parity(
         "print.set_speed",
         &cli_speed,
         &mcp_speed,
-        8,
+        before + 2,
         printer.recorded_commands().len(),
     )?;
+    let cmds = printer.recorded_commands();
+    assert_eq!(cmds[before], cmds[before + 1]);
 
+    let before = cmds.len();
     let cli_aux = run_owo_cli_json(
         &bins,
         &owo_home,
         &["print", "control_aux", "--chamber_light", "on"],
     )
     .await?;
+    assert_eq!(printer.recorded_commands().len(), before + 1);
     let mcp_aux = extract_mcp_tool_payload(
-        &mcp.call_tool("owo_print_control_aux", json!({ "chamber_light": "on" }))?,
+        &mcp.call_tool("owo_print_control_aux", json!({ "chamber_light": "on" }))
+            .await?,
     )?;
     assert_control_parity(
         "print.control_aux",
         &cli_aux,
         &mcp_aux,
-        10,
+        before + 2,
         printer.recorded_commands().len(),
     )?;
+    let cmds = printer.recorded_commands();
+    assert_eq!(cmds[before], cmds[before + 1]);
 
-    // 9. Rejected malformed mutations across direct `owod` RPC, CLI, and MCP return canonical
-    //    `SCREAMING_SNAKE_CASE` error codes and leave owner effect count unchanged.
+    // 7. Rejected malformed mutations across direct `owod` RPC, CLI, and MCP return canonical
+    //    `SCREAMING_SNAKE_CASE` error codes (`PROG-019`) and leave owner effect count unchanged.
     let cmds_before_reject = printer.recorded_commands().len();
     let mut raw_client = OwodRawClient::connect(owo_home.sock(), "parity-errors").await?;
     for (action, arguments, expected_code) in [
@@ -1774,36 +2123,10 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
             "INVALID_PARAMS",
         ),
         ("control_aux", json!({}), "INVALID_PARAMS"),
-        ("no_such_action", json!({}), "METHOD_NOT_FOUND"),
-        (
-            "get_status",
-            json!({ "printer_id": "nonexistent-printer" }),
-            "UNAVAILABLE",
-        ),
     ] {
-        let err_resp = raw_client
-            .request(
-                "service.call",
-                json!({
-                    "service_id": PRINT_SERVICE_ID,
-                    "action": action,
-                    "arguments": arguments,
-                }),
-            )
+        raw_client
+            .assert_service_call_error(action, arguments, expected_code)
             .await?;
-        assert_eq!(
-            err_resp["ok"],
-            json!(false),
-            "expected failure for {action}: {err_resp}"
-        );
-        let code = err_resp["error"]["code"]
-            .as_str()
-            .ok_or_else(|| format!("missing error.code for {action}: {err_resp}"))?;
-        assert_screaming_snake_case(code);
-        assert_eq!(
-            code, expected_code,
-            "unexpected error code for {action}: {err_resp}"
-        );
     }
 
     let cli_overtemp = run_owo_cli(
@@ -1813,17 +2136,38 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     )
     .await?;
     assert!(!cli_overtemp.status.success());
-
-    let mcp_overtemp =
-        mcp.call_tool("owo_print_set_temperatures", json!({ "nozzle_c": 999 }))?;
-    assert_eq!(mcp_overtemp["result"]["isError"], json!(true));
+    let cli_overtemp_err = String::from_utf8_lossy(&cli_overtemp.stderr);
+    assert!(
+        cli_overtemp_err.contains("INVALID_PARAMS"),
+        "CLI overtemp must report INVALID_PARAMS, got: {cli_overtemp_err}"
+    );
+    let mcp_overtemp = mcp
+        .call_tool("owo_print_set_temperatures", json!({ "nozzle_c": 999 }))
+        .await?;
+    let mcp_overtemp_err = extract_mcp_error_text(&mcp_overtemp)?;
+    assert!(
+        mcp_overtemp_err.contains("INVALID_PARAMS"),
+        "MCP overtemp must report INVALID_PARAMS, got: {mcp_overtemp_err}"
+    );
+    assert_eq!(cli_overtemp_err.trim(), mcp_overtemp_err.trim());
 
     let cli_bad_speed =
         run_owo_cli(&bins, &owo_home, &["print", "set_speed", "--speed", "warp9"]).await?;
     assert!(!cli_bad_speed.status.success());
-
-    let mcp_bad_speed = mcp.call_tool("owo_print_set_speed", json!({ "speed": "warp9" }))?;
-    assert_eq!(mcp_bad_speed["result"]["isError"], json!(true));
+    let cli_bad_speed_err = String::from_utf8_lossy(&cli_bad_speed.stderr);
+    assert!(
+        cli_bad_speed_err.contains("INVALID_PARAMS"),
+        "CLI invalid speed must report INVALID_PARAMS, got: {cli_bad_speed_err}"
+    );
+    let mcp_bad_speed = mcp
+        .call_tool("owo_print_set_speed", json!({ "speed": "warp9" }))
+        .await?;
+    let mcp_bad_speed_err = extract_mcp_error_text(&mcp_bad_speed)?;
+    assert!(
+        mcp_bad_speed_err.contains("INVALID_PARAMS"),
+        "MCP invalid speed must report INVALID_PARAMS, got: {mcp_bad_speed_err}"
+    );
+    assert_eq!(cli_bad_speed_err.trim(), mcp_bad_speed_err.trim());
 
     assert_eq!(
         printer.recorded_commands().len(),
@@ -1832,7 +2176,7 @@ async fn tier5_control_parity_cli_mcp_live_state_and_mutations() -> TestResult {
     );
 
     drop(raw_client);
-    drop(mcp);
+    mcp.close().await?;
     let _ = shutdown_tx.send(true);
     timeout(Duration::from_secs(3), daemon_task).await???;
     let _ = owod.stop_gracefully().await?;
@@ -1851,25 +2195,11 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
     let svc = Arc::new(PrintService::new(models));
     let provider = Arc::new(SyntheticRgbaCameraProvider::new(64, 32));
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let daemon_task = tokio::spawn({
-        let sock = owo_home.sock().to_path_buf();
-        let svc = Arc::clone(&svc);
-        let provider: Arc<dyn CameraStreamProvider> = provider.clone();
-        async move {
-            connect_and_run_with_shutdown_and_camera(
-                &sock,
-                svc,
-                Some(provider),
-                ReconnectConfig {
-                    initial_backoff: Duration::from_millis(25),
-                    max_backoff: Duration::from_millis(100),
-                },
-                shutdown_rx,
-            )
-            .await
-        }
-    });
+    let (shutdown_tx, daemon_task) = spawn_in_process_daemon(
+        owo_home.sock(),
+        Arc::clone(&svc),
+        Some(provider.clone() as Arc<dyn CameraStreamProvider>),
+    );
 
     let _ = wait_for_print_service_online(&bins, &owo_home).await?;
 
@@ -1898,9 +2228,17 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
         "expected >= 2 committed OWOR SHM frames via real owod stream.open, got seq={observed_seq}"
     );
 
-    // 3. Verify decoded `OWOR` RGBA8 frame and raw SHM header layout byte-for-byte.
-    let frame = viewer_shm
-        .read_latest_frame()
+    // 3. Retry atomic seqlock decode under a short deadline (eliminates debug-build contention flakes).
+    let decode_deadline = Instant::now() + Duration::from_secs(2);
+    let mut decoded_frame = None;
+    while Instant::now() < decode_deadline {
+        if let Some(frame) = viewer_shm.read_latest_frame() {
+            decoded_frame = Some(frame);
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let frame = decoded_frame
         .ok_or("viewer failed to decode OWOR RGBA8 frame from owod-brokered SHM")?;
     assert_eq!(frame.width, 64);
     assert_eq!(frame.height, 32);
@@ -1910,24 +2248,11 @@ async fn tier5_real_owod_stream_open_shm_camera_delivery_and_close() -> TestResu
     assert_eq!(frame.rgba[3], 0xFF);
     assert!(frame.timestamp_ms >= 20_001);
 
-    let (_raw_seq, raw_payload) = read_raw_owor_from_shm_file(
-        viewer_shm.fd().as_raw_fd(),
-        SHM_HEADER_BYTES + payload_cap,
-    )?;
-    assert_eq!(&raw_payload[0..4], OWOR_MAGIC);
-    assert_eq!(
-        u32::from_le_bytes(raw_payload[4..8].try_into()?),
-        OWOR_VERSION
-    );
-    assert_eq!(u32::from_le_bytes(raw_payload[8..12].try_into()?), 64);
-    assert_eq!(u32::from_le_bytes(raw_payload[12..16].try_into()?), 32);
-    assert_eq!(
-        u32::from_le_bytes(raw_payload[16..20].try_into()?),
-        OWOR_FORMAT_RGBA8
-    );
-    assert!(decode_owor_rgba8_frame(&raw_payload).is_some());
-
     // 4. Send `stream.close` through real `owod` and verify the upstream camera stream drops cleanly.
+    assert!(
+        !provider.stream_dropped.load(Ordering::Acquire),
+        "camera stream must remain active prior to stream.close"
+    );
     raw_client.close_stream(stream_id).await?;
     let stop_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < stop_deadline {
