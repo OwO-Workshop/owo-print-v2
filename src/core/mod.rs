@@ -45,7 +45,8 @@ pub use local_network::{
     LocalNetworkStatus, MAX_PREFLIGHT_TIMEOUT, NwConnectionState, NwErrorDomain, PRINT_BUNDLE_ID,
     PermReportDelivery, build_auth_perm_report_params, build_auth_perm_report_service_call,
     clamp_preflight_timeout, classify_nw_transition, format_local_network_denied_message,
-    is_local_network_denied_errno, is_local_network_denied_io, preflight_local_network,
+    is_local_network_denied_errno, is_local_network_denied_io,
+    local_network_denied_message_for_io, preflight_local_network,
     preflight_local_network_blocking, report_local_network_permission_best_effort,
     translate_lan_io_error, translate_print_error,
 };

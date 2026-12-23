@@ -8,7 +8,6 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 
@@ -43,8 +42,7 @@ pub const DNS_SERVICE_ERR_POLICY_DENIED: i32 = -65_570;
 const PERM_REPORT_SERVICE_CALL_TIMEOUT_MS: u64 = 2_000;
 
 /// Normalized macOS TCC permission status matching `owo-authd`'s `TccStatus` wire enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalNetworkStatus {
     Granted,
     Denied,
@@ -68,7 +66,7 @@ impl LocalNetworkStatus {
 }
 
 /// Result of a bounded Local Network consent preflight probe against a LAN printer address.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalNetworkPreflightReport {
     pub status: LocalNetworkStatus,
     pub target: String,
@@ -141,19 +139,28 @@ pub fn format_local_network_denied_message(target: &str, cause: &str) -> String 
     )
 }
 
+/// Returns an actionable Local Network denial message if `err` matches Sequoia Local Network
+/// privacy blocking (`EHOSTUNREACH`, `ENETUNREACH`, `EPERM`, `EACCES`), or `None` otherwise.
+#[must_use]
+pub fn local_network_denied_message_for_io(err: &io::Error, target: &str) -> Option<String> {
+    if !is_local_network_denied_io(err) {
+        return None;
+    }
+    let cause = match err.raw_os_error() {
+        Some(code) => format!("errno {code}: {err}"),
+        None => err.to_string(),
+    };
+    Some(format_local_network_denied_message(target, &cause))
+}
+
 /// Translates a LAN socket [`io::Error`] into [`PrintError::LocalNetworkDenied`] when the error
 /// matches Sequoia Local Network privacy denial (`EHOSTUNREACH`, `ENETUNREACH`, `EPERM`, `EACCES`),
 /// leaving all other I/O errors as [`PrintError::Io`].
 #[must_use]
 pub fn translate_lan_io_error(err: io::Error, target: &str) -> PrintError {
-    if is_local_network_denied_io(&err) {
-        let cause = match err.raw_os_error() {
-            Some(code) => format!("errno {code}: {err}"),
-            None => err.to_string(),
-        };
-        PrintError::LocalNetworkDenied(format_local_network_denied_message(target, &cause))
-    } else {
-        PrintError::Io(err)
+    match local_network_denied_message_for_io(&err, target) {
+        Some(msg) => PrintError::LocalNetworkDenied(msg),
+        None => PrintError::Io(err),
     }
 }
 
@@ -188,6 +195,8 @@ pub const fn classify_nw_transition(
             _ => Some(LocalNetworkStatus::Unknown),
         },
         NwConnectionState::Waiting => match error {
+            // Network.framework delivers TCP RST (ECONNREFUSED) in Waiting state for retryable paths.
+            Some((NwErrorDomain::Posix, libc::ECONNREFUSED)) => Some(LocalNetworkStatus::Granted),
             Some((NwErrorDomain::Posix, code)) if is_local_network_denied_errno(code) => {
                 Some(LocalNetworkStatus::Denied)
             }
@@ -227,6 +236,18 @@ pub fn build_auth_perm_report_params(status: LocalNetworkStatus) -> Value {
 /// Builds the complete `owod` v2 `service.call` request frame for `auth.perm_report`.
 #[must_use]
 pub fn build_auth_perm_report_service_call(req_id: u64, status: LocalNetworkStatus) -> Value {
+    build_auth_perm_report_service_call_with_timeout(
+        req_id,
+        status,
+        PERM_REPORT_SERVICE_CALL_TIMEOUT_MS,
+    )
+}
+
+fn build_auth_perm_report_service_call_with_timeout(
+    req_id: u64,
+    status: LocalNetworkStatus,
+    timeout_ms: u64,
+) -> Value {
     json!({
         "type": "req",
         "id": req_id,
@@ -235,7 +256,7 @@ pub fn build_auth_perm_report_service_call(req_id: u64, status: LocalNetworkStat
             "service_id": "auth",
             "action": "perm_report",
             "arguments": build_auth_perm_report_params(status),
-            "timeout_ms": PERM_REPORT_SERVICE_CALL_TIMEOUT_MS,
+            "timeout_ms": timeout_ms.clamp(100, PERM_REPORT_SERVICE_CALL_TIMEOUT_MS),
         },
     })
 }
@@ -251,7 +272,14 @@ pub async fn report_local_network_permission_best_effort(
     timeout: Duration,
 ) -> PermReportDelivery {
     let bounded = clamp_preflight_timeout(timeout);
-    match tokio::time::timeout(bounded, send_perm_report_once(socket_path, status)).await {
+    let call_timeout_ms =
+        u64::try_from(bounded.as_millis()).unwrap_or(PERM_REPORT_SERVICE_CALL_TIMEOUT_MS);
+    match tokio::time::timeout(
+        bounded,
+        send_perm_report_once(socket_path, status, call_timeout_ms),
+    )
+    .await
+    {
         Ok(delivery) => delivery,
         Err(_) => PermReportDelivery::SkippedOffline(format!(
             "timed out after {}ms talking to {}",
@@ -264,6 +292,7 @@ pub async fn report_local_network_permission_best_effort(
 async fn send_perm_report_once(
     socket_path: &Path,
     status: LocalNetworkStatus,
+    call_timeout_ms: u64,
 ) -> PermReportDelivery {
     let mut stream = match UnixStream::connect(socket_path).await {
         Ok(s) => s,
@@ -309,7 +338,7 @@ async fn send_perm_report_once(
         Err(msg) => return PermReportDelivery::SkippedOffline(msg),
     }
 
-    let call = build_auth_perm_report_service_call(3, status);
+    let call = build_auth_perm_report_service_call_with_timeout(3, status, call_timeout_ms);
     if let Err(err) = write_json_frame(&mut stream, &call).await {
         return PermReportDelivery::SkippedOffline(format!(
             "failed to send auth.perm_report: {err}"
@@ -336,7 +365,9 @@ async fn read_response_for_id(stream: &mut UnixStream, expected_id: u64) -> Resu
         match frame.get("type").and_then(Value::as_str) {
             Some("ping") => {
                 let ts_ms = frame.get("ts_ms").and_then(Value::as_u64).unwrap_or(0);
-                let _ = write_json_frame(stream, &json!({ "type": "pong", "ts_ms": ts_ms })).await;
+                write_json_frame(stream, &json!({ "type": "pong", "ts_ms": ts_ms }))
+                    .await
+                    .map_err(|err| format!("failed to send pong on owod.sock: {err}"))?;
             }
             Some("notify") => {}
             Some("res") if frame.get("id").and_then(Value::as_u64) == Some(expected_id) => {
@@ -575,6 +606,14 @@ mod macos_nw {
                 ));
                 shared.cv.notify_all();
             }
+            (NwConnectionState::Waiting, Some(LocalNetworkStatus::Granted)) => {
+                guard.terminal = Some((
+                    LocalNetworkStatus::Granted,
+                    "NWConnection reached LAN host (TCP ECONNREFUSED in waiting); Local Network permitted"
+                        .to_owned(),
+                ));
+                shared.cv.notify_all();
+            }
             (NwConnectionState::Failed, Some(status)) => {
                 let detail = match err_info {
                     Some((NwErrorDomain::Posix, libc::ECONNREFUSED)) => {
@@ -598,6 +637,10 @@ mod macos_nw {
                 };
                 guard.waiting_denial = Some(detail);
             }
+            (NwConnectionState::Preparing, _) => {
+                // User may have clicked Allow during the preflight window; clear any prior waiting denial.
+                guard.waiting_denial = None;
+            }
             _ => {}
         }
     }
@@ -609,6 +652,21 @@ mod macos_nw {
             if !self.0.is_null() {
                 // SAFETY: `self.0` is an owned `nw_object_t` returned by `nw_*_create*`.
                 unsafe { nw_release(self.0) };
+            }
+        }
+    }
+
+    struct NwConnectionGuard(*mut c_void);
+
+    impl Drop for NwConnectionGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Cancel before release so Network.framework stops probing and releases
+                // the heap-copied state-changed handler block even on early exit.
+                unsafe {
+                    nw_connection_cancel(self.0);
+                    nw_release(self.0);
+                }
             }
         }
     }
@@ -654,8 +712,9 @@ mod macos_nw {
         });
 
         // SAFETY: All pointers are null-checked before use and freed deterministically via RAII
-        // guards (`NwObjectGuard` / `DispatchQueueGuard`). `NwStateBlock` uses Clang Block ABI
-        // copy/dispose helpers to manage `Arc<NwPreflightShared>` lifetime across `Block_copy`.
+        // guards (`NwObjectGuard` / `NwConnectionGuard` / `DispatchQueueGuard`). `NwStateBlock`
+        // uses Clang Block ABI copy/dispose helpers to manage `Arc<NwPreflightShared>` lifetime
+        // across `Block_copy`.
         let conn = unsafe {
             let queue = DispatchQueueGuard(dispatch_queue_create(c_label.as_ptr(), std::ptr::null()));
             if queue.0.is_null() {
@@ -690,7 +749,7 @@ mod macos_nw {
                 };
             }
 
-            let conn = NwObjectGuard(nw_connection_create(endpoint.0, params.0));
+            let conn = NwConnectionGuard(nw_connection_create(endpoint.0, params.0));
             if conn.0.is_null() {
                 return LocalNetworkPreflightReport {
                     status: LocalNetworkStatus::Unknown,
@@ -720,7 +779,12 @@ mod macos_nw {
             Ok(mut guard) => {
                 loop {
                     if let Some((st, msg)) = guard.terminal.take() {
-                        break (st, msg);
+                        let detail = if st == LocalNetworkStatus::Denied {
+                            format_local_network_denied_message(&target, &msg)
+                        } else {
+                            msg
+                        };
+                        break (st, detail);
                     }
                     let now = Instant::now();
                     if now >= deadline {
@@ -757,11 +821,7 @@ mod macos_nw {
             ),
         };
 
-        // SAFETY: Always cancel the connection before releasing `conn` so Network.framework
-        // stops probing and releases the heap-copied state-changed handler block.
-        unsafe {
-            nw_connection_cancel(conn.0);
-        }
+        drop(conn);
 
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         LocalNetworkPreflightReport {

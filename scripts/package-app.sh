@@ -160,8 +160,14 @@ else
   fi
 fi
 
-if [ -n "$EXPLICIT_TEAM_ID" ] && [[ ! "$EXPLICIT_TEAM_ID" =~ ^[A-Za-z0-9]{10}$ ]]; then
-  die "invalid Team ID '$EXPLICIT_TEAM_ID' (expected 10 alphanumeric characters)" 2
+if [ -n "$EXPLICIT_TEAM_ID" ]; then
+  EXPLICIT_TEAM_ID="$(printf '%s' "$EXPLICIT_TEAM_ID" | tr '[:lower:]' '[:upper:]')"
+  if [[ ! "$EXPLICIT_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+    die "invalid Team ID '$EXPLICIT_TEAM_ID' (expected 10 alphanumeric characters)" 2
+  fi
+fi
+if [ -n "$CODESIGN_SCRIPT" ] && [ ! -f "$CODESIGN_SCRIPT" ]; then
+  die "codesign helper not found: $CODESIGN_SCRIPT" 1
 fi
 
 command -v python3 >/dev/null 2>&1 || die "python3 is required" 1
@@ -236,10 +242,18 @@ app_dir = out_dir / bundle_name
 contents_dir = app_dir / "Contents"
 macos_dir = contents_dir / "MacOS"
 resources_dir = contents_dir / "Resources"
-if app_dir.exists():
-    shutil.rmtree(app_dir)
-macos_dir.mkdir(parents=True, exist_ok=True)
-resources_dir.mkdir(parents=True, exist_ok=True)
+
+if binary_arg:
+    src_bin = Path(binary_arg)
+    if not src_bin.is_file():
+        raise SystemExit(f"binary not found: {src_bin}")
+    if app_dir.exists():
+        resolved_app = app_dir.resolve()
+        resolved_bin = src_bin.resolve()
+        if resolved_bin == resolved_app or resolved_app in resolved_bin.parents:
+            raise SystemExit(f"--binary cannot reside inside output bundle: {src_bin}")
+elif mode != "check":
+    raise SystemExit("missing executable binary path")
 
 with plist_template.open("rb") as fh:
     plist_data = plistlib.load(fh)
@@ -247,70 +261,48 @@ with plist_template.open("rb") as fh:
 plist_data["CFBundleShortVersionString"] = version
 plist_data["CFBundleVersion"] = bundle_version
 
+if plist_data.get("CFBundleIdentifier") != "dev.owo.printd":
+    raise SystemExit("Info.plist CFBundleIdentifier mismatch")
+if plist_data.get("CFBundleExecutable") != "owo-printd":
+    raise SystemExit("Info.plist CFBundleExecutable mismatch")
+if plist_data.get("CFBundleName") != "OwO Print":
+    raise SystemExit("Info.plist CFBundleName mismatch")
+if plist_data.get("CFBundlePackageType") != "APPL":
+    raise SystemExit("Info.plist CFBundlePackageType mismatch")
+if plist_data.get("LSUIElement") is not True:
+    raise SystemExit("Info.plist must set LSUIElement = true")
+usage_desc = plist_data.get("NSLocalNetworkUsageDescription")
+if not isinstance(usage_desc, str) or not usage_desc.strip():
+    raise SystemExit("Info.plist must declare non-empty NSLocalNetworkUsageDescription")
+
+if app_dir.exists():
+    shutil.rmtree(app_dir)
+macos_dir.mkdir(parents=True, exist_ok=True)
+resources_dir.mkdir(parents=True, exist_ok=True)
+
 plist_path = contents_dir / "Info.plist"
 with plist_path.open("wb") as fh:
     plistlib.dump(plist_data, fh, fmt=plistlib.FMT_XML, sort_keys=True)
 
 dest_bin = macos_dir / exec_name
 if binary_arg:
-    src_bin = Path(binary_arg)
-    if not src_bin.is_file():
-        raise SystemExit(f"binary not found: {src_bin}")
     # Copy file bytes only (avoid chflags/xattr errors on SIP-protected binaries).
     shutil.copyfile(src_bin, dest_bin)
-elif mode == "check":
-    if sys.platform == "darwin" and sign_mode == "sign" and Path("/usr/bin/true").is_file():
-        # Copy a minimal system Mach-O binary so codesign verification works in --check --sign.
-        shutil.copyfile("/usr/bin/true", dest_bin)
-    else:
-        dest_bin.write_text("#!/bin/sh\nexec owo-printd \"$@\"\n", encoding="utf-8")
+elif sys.platform == "darwin" and sign_mode == "sign" and Path("/usr/bin/true").is_file():
+    # Copy a minimal system Mach-O binary so codesign verification works in --check --sign.
+    shutil.copyfile("/usr/bin/true", dest_bin)
 else:
-    raise SystemExit("missing executable binary path")
+    dest_bin.write_text("#!/bin/sh\nexec owo-printd \"$@\"\n", encoding="utf-8")
 
 bundle_manifest = copy.deepcopy(manifest)
 bundle_manifest["version"] = version
 dest_manifest = resources_dir / "owo-component.json"
 dest_manifest.write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
 
-# Enforce 0755 dirs/exec and 0644 data files with zero symlinks.
-for dirpath, dirnames, filenames in os.walk(app_dir, followlinks=False):
-    dp = Path(dirpath)
-    if dp.is_symlink():
-        raise SystemExit(f"symlink disallowed in bundle: {dp}")
-    os.chmod(dp, 0o755)
-    for dname in dirnames:
-        sub = dp / dname
-        if sub.is_symlink():
-            raise SystemExit(f"symlink disallowed in bundle: {sub}")
-        os.chmod(sub, 0o755)
-    for fname in filenames:
-        fp = dp / fname
-        if fp.is_symlink():
-            raise SystemExit(f"symlink disallowed in bundle: {fp}")
-        os.chmod(fp, 0o755 if fp == dest_bin else 0o644)
-
-# Validate assembled Info.plist and manifest invariants.
-with plist_path.open("rb") as fh:
-    loaded_plist = plistlib.load(fh)
-
-if loaded_plist.get("CFBundleIdentifier") != "dev.owo.printd":
-    raise SystemExit("Info.plist CFBundleIdentifier mismatch")
-if loaded_plist.get("CFBundleExecutable") != "owo-printd":
-    raise SystemExit("Info.plist CFBundleExecutable mismatch")
-if loaded_plist.get("CFBundleName") != "OwO Print":
-    raise SystemExit("Info.plist CFBundleName mismatch")
-if loaded_plist.get("CFBundlePackageType") != "APPL":
-    raise SystemExit("Info.plist CFBundlePackageType mismatch")
-if loaded_plist.get("LSUIElement") is not True:
-    raise SystemExit("Info.plist must set LSUIElement = true")
-usage_desc = loaded_plist.get("NSLocalNetworkUsageDescription")
-if not isinstance(usage_desc, str) or not usage_desc.strip():
-    raise SystemExit("Info.plist must declare non-empty NSLocalNetworkUsageDescription")
-
 if sys.platform == "darwin" and shutil.which("plutil"):
     subprocess.run(["plutil", "-lint", str(plist_path)], check=True, stdout=subprocess.DEVNULL)
 
-# Ensure zero unexpected Contents/MacOS entries, zero Frameworks, and exact file modes.
+# Ensure zero unexpected Contents/MacOS entries, zero Frameworks, zero symlinks, and 0755/0644 modes.
 if list(macos_dir.iterdir()) != [dest_bin]:
     raise SystemExit(f"Contents/MacOS must contain only {exec_name}")
 if (contents_dir / "Frameworks").exists():
@@ -322,12 +314,11 @@ for dirpath, dirnames, filenames in os.walk(app_dir, followlinks=False):
         lst = item.lstat()
         if stat.S_ISLNK(lst.st_mode):
             raise SystemExit(f"symlink found in bundle: {item}")
-        perm = stat.S_IMODE(lst.st_mode)
-        if (perm & 0o022) != 0:
-            raise SystemExit(f"group/world writable entry in bundle: {item} ({oct(perm)})")
         expected = 0o755 if (stat.S_ISDIR(lst.st_mode) or item == dest_bin) else 0o644
-        if perm != expected:
-            raise SystemExit(f"mode mismatch on {item}: {oct(perm)} != {oct(expected)}")
+        os.chmod(item, expected)
+        actual = stat.S_IMODE(item.lstat().st_mode)
+        if actual != expected or (actual & 0o022) != 0:
+            raise SystemExit(f"mode mismatch on {item}: {oct(actual)} != {oct(expected)}")
 
 print(str(app_dir))
 PY
@@ -339,6 +330,8 @@ extract_dvv_team_id() {
 
 extract_dr_ou_unique() {
   # Fail-closed Designated Requirement subject.OU parser skipping quoted strings and /* ... */ comments.
+  # Accepts both quoted ("8LQ6QL6WKH", digit-leading) and unquoted (ABCD123456, letter-leading)
+  # Team IDs as emitted by macOS `codesign -d -r-`.
   python3 - "$1" <<'PY'
 import sys
 
@@ -351,14 +344,18 @@ while i < n:
     ch = dr[i]
     if ch == '"':
         i += 1
+        closed = False
         while i < n:
             if dr[i] == "\\" and i + 1 < n:
                 i += 2
                 continue
             if dr[i] == '"':
                 i += 1
+                closed = True
                 break
             i += 1
+        if not closed:
+            sys.exit(0)
         continue
     if ch == "/" and i + 1 < n and dr[i + 1] == "*":
         end = dr.find("*/", i + 2)
@@ -379,23 +376,36 @@ while i < n:
         j += 1
         while j < n and dr[j].isspace():
             j += 1
-        if j >= n or dr[j] != '"':
-            sys.exit(0)
-        j += 1
-        start = j
-        while j < n and dr[j] != '"':
-            if dr[j] == "\\":
-                sys.exit(0)
-            j += 1
         if j >= n:
             sys.exit(0)
-        val = dr[start:j]
+        if dr[j] == '"':
+            j += 1
+            start = j
+            while j < n and dr[j] != '"':
+                if dr[j] == "\\":
+                    sys.exit(0)
+                j += 1
+            if j >= n:
+                sys.exit(0)
+            val = dr[start:j]
+            j += 1
+        else:
+            start = j
+            while j < n and dr[j].isalnum():
+                j += 1
+            val = dr[start:j]
+            if j < n and not (
+                dr[j].isspace()
+                or dr[j] in ");"
+                or (dr[j] == "/" and j + 1 < n and dr[j + 1] == "*")
+            ):
+                sys.exit(0)
         if not val or not val.isalnum():
             sys.exit(0)
         if found is not None and found != val:
             sys.exit(0)
         found = val
-        i = j + 1
+        i = j
         continue
     i += 1
 
@@ -535,12 +545,15 @@ def match_prefix(identities: list[tuple[str, str]], prefix: str) -> list[tuple[s
 def filter_by_team(identities: list[tuple[str, str]], team: str) -> list[tuple[str, str]]:
     if not team:
         return identities
-    exact = [
-        (sha1, cn)
-        for sha1, cn in identities
-        if (extract_team_id_from_cert(sha1, cn) or extract_team_id_from_cn(cn)) == team
-    ]
-    return exact
+    exact: list[tuple[str, str]] = []
+    missing_ou: list[tuple[str, str]] = []
+    for sha1, cn in identities:
+        cert_team = extract_team_id_from_cert(sha1, cn) or extract_team_id_from_cn(cn)
+        if cert_team == team:
+            exact.append((sha1, cn))
+        elif not cert_team:
+            missing_ou.append((sha1, cn))
+    return exact if exact else missing_ou
 
 
 def select_single(candidates: list[tuple[str, str]], label: str) -> tuple[str, str]:
@@ -668,7 +681,8 @@ PY
       || die "codesign --verify --deep --strict -v failed for $APP_DIR" 1
     DVV_OUT="$(codesign -dvv -- "$APP_DIR" 2>&1)" \
       || die "codesign -dvv failed for $APP_DIR" 1
-    DR_OUT="$(codesign -d -r- -- "$APP_DIR" 2>&1)" \
+    # Capture stdout only so stderr's `Executable=<path>` cannot inject quotes or `/*` into DR parsing.
+    DR_OUT="$(codesign -d -r- -- "$APP_DIR" 2>/dev/null)" \
       || die "codesign -d -r- failed for $APP_DIR" 1
 
     printf '%s\n' "$DVV_OUT" | grep -Fqx "Identifier=$CANONICAL_BUNDLE_ID" \

@@ -18,10 +18,11 @@ use owo_printd::core::{
     NwConnectionState, NwErrorDomain, PRINT_BUNDLE_ID, PermReportDelivery, PrintError,
     build_auth_perm_report_params, build_auth_perm_report_service_call, clamp_preflight_timeout,
     classify_nw_transition, is_local_network_denied_errno, is_local_network_denied_io,
-    preflight_local_network, report_local_network_permission_best_effort, translate_lan_io_error,
-    translate_print_error,
+    local_network_denied_message_for_io, preflight_local_network,
+    report_local_network_permission_best_effort, translate_lan_io_error, translate_print_error,
 };
 use owo_printd::daemon::{read_json_frame, write_json_frame};
+use owo_printd::service::ServiceError;
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
@@ -152,6 +153,43 @@ fn package_app_script_has_zero_personal_paths_and_passes_check_mode()
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("id=dev.owo.printd"));
+
+    // Explicit missing `--codesign-script` must fail closed instead of silently falling back.
+    let missing_helper = Command::new("bash")
+        .arg(&script_path)
+        .args(["--check", "--codesign-script", "/nonexistent/codesign-owo.sh"])
+        .output()?;
+    assert!(
+        !missing_helper.status.success(),
+        "missing --codesign-script must fail closed"
+    );
+
+    // Regression test: extract_dr_ou_unique accepts both digit-leading quoted and letter-leading
+    // unquoted Team IDs emitted by macOS `codesign -d -r-`, and rejects unterminated quotes.
+    let dr_probe = Command::new("bash")
+        .args([
+            "-c",
+            r#"
+            set -euo pipefail
+            script_path="$1"
+            eval "$(sed -n '/^extract_dr_ou_unique()/,/^}/p' "$script_path")"
+            got_quoted="$(extract_dr_ou_unique 'designated => identifier "dev.owo.printd" and certificate leaf[subject.OU] = "8LQ6QL6WKH"')"
+            [ "$got_quoted" = "8LQ6QL6WKH" ]
+            got_unquoted="$(extract_dr_ou_unique 'designated => identifier "dev.owo.printd" and certificate leaf[subject.OU] = ABCD123456 and anchor apple generic')"
+            [ "$got_unquoted" = "ABCD123456" ]
+            got_unterm="$(extract_dr_ou_unique 'designated => identifier "unterminated and certificate leaf[subject.OU] = ABCD123456')"
+            [ -z "$got_unterm" ]
+            "#,
+            "bash",
+        ])
+        .arg(&script_path)
+        .output()?;
+    assert!(
+        dr_probe.status.success(),
+        "DR subject.OU parser regression check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dr_probe.stdout),
+        String::from_utf8_lossy(&dr_probe.stderr)
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -303,6 +341,23 @@ fn translates_ehostunreach_enetunreach_eperm_and_preserves_other_errors() {
         mqtt_denied.to_print_error(),
         PrintError::LocalNetworkDenied(_)
     ));
+
+    let svc_err = ServiceError::from_print_error(mqtt_denied.to_print_error());
+    assert_eq!(svc_err.code(), "POLICY_DENIED");
+    assert!(
+        local_network_denied_message_for_io(
+            &io::Error::from_raw_os_error(libc::EHOSTUNREACH),
+            "192.168.1.50:8883"
+        )
+        .is_some_and(|m| m.contains(LOCAL_NETWORK_SETTINGS_URL))
+    );
+    assert!(
+        local_network_denied_message_for_io(
+            &io::Error::from_raw_os_error(libc::ECONNREFUSED),
+            "192.168.1.50:8883"
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -314,6 +369,13 @@ fn nw_connection_transition_classifier_handles_granted_denied_and_pending() {
     assert_eq!(
         classify_nw_transition(
             NwConnectionState::Failed,
+            Some((NwErrorDomain::Posix, libc::ECONNREFUSED))
+        ),
+        Some(LocalNetworkStatus::Granted)
+    );
+    assert_eq!(
+        classify_nw_transition(
+            NwConnectionState::Waiting,
             Some((NwErrorDomain::Posix, libc::ECONNREFUSED))
         ),
         Some(LocalNetworkStatus::Granted)

@@ -50,7 +50,7 @@ use owo_printd::slicer::{
 use rustls::pki_types::ServerName;
 use serde::Serialize;
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
@@ -343,17 +343,9 @@ fn check_local_network(
             None,
         );
     }
-    let Some(cfg) = loaded_config else {
-        return (
-            DoctorCheck {
-                id: "local_network",
-                status: DoctorStatus::Warn,
-                detail: "no printers configured; skipping macOS Local Network preflight".to_owned(),
-            },
-            None,
-        );
-    };
-    let Some(first_printer) = ordered_printers(cfg).into_iter().next() else {
+    let Some(first_printer) =
+        loaded_config.and_then(|cfg| ordered_printers(cfg).into_iter().next())
+    else {
         return (
             DoctorCheck {
                 id: "local_network",
@@ -974,22 +966,17 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
             }
         };
         let target_label = addr.to_socket_addr().to_string();
-        let preflight = rt.block_on(preflight_local_network(addr, DEFAULT_PREFLIGHT_TIMEOUT));
-        if preflight.status == LocalNetworkStatus::Denied {
-            let sock = resolve_effective_socket(None);
-            let _ = rt.block_on(report_local_network_permission_best_effort(
-                &sock,
-                LocalNetworkStatus::Denied,
-                Duration::from_secs(1),
-            ));
-            eprintln!("owo-printd onboard: {}", PrintError::LocalNetworkDenied(preflight.detail));
-            return ExitCode::FAILURE;
-        }
-        match rt.block_on(probe_tofu_tls_fingerprint(addr, TOFU_PROBE_TIMEOUT)) {
+        let preflight = preflight_local_network_blocking(addr, DEFAULT_PREFLIGHT_TIMEOUT);
+        let probe_res = if preflight.status == LocalNetworkStatus::Denied {
+            Err(PrintError::LocalNetworkDenied(preflight.detail))
+        } else {
+            rt.block_on(probe_tofu_tls_fingerprint(addr, TOFU_PROBE_TIMEOUT))
+                .map_err(|err| translate_print_error(err, &target_label))
+        };
+        match probe_res {
             Ok(fp) => profile.tls_cert_sha256 = Some(fp),
             Err(err) => {
-                let translated = translate_print_error(err, &target_label);
-                if matches!(translated, PrintError::LocalNetworkDenied(_)) {
+                if matches!(err, PrintError::LocalNetworkDenied(_)) {
                     let sock = resolve_effective_socket(None);
                     let _ = rt.block_on(report_local_network_permission_best_effort(
                         &sock,
@@ -997,7 +984,7 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
                         Duration::from_secs(1),
                     ));
                 }
-                eprintln!("owo-printd onboard: TOFU TLS probe failed: {translated}");
+                eprintln!("owo-printd onboard: TOFU TLS probe failed: {err}");
                 return ExitCode::FAILURE;
             }
         }
@@ -1076,12 +1063,14 @@ async fn connect_printer_resilient(
 ) {
     // Retry initial connection until BambuMqttClient's internal event loop owns ongoing reconnects.
     let mut err_rx = backend.error_receiver();
+    let mut telemetry_rx = backend.telemetry_receiver();
     let mut backoff = PRINTER_CONNECT_INITIAL_BACKOFF;
     let mut reported_denied = false;
     loop {
         match backend.connect().await {
             Ok(()) => {
                 if reported_denied {
+                    reported_denied = false;
                     let _ = report_local_network_permission_best_effort(
                         &socket_path,
                         LocalNetworkStatus::Granted,
@@ -1113,26 +1102,11 @@ async fn connect_printer_resilient(
         }
     }
 
-    // Monitor async session errors without competing with BambuMqttClient's internal reconnect loop.
-    let initial_err = err_rx.borrow_and_update().clone();
-    if let Some(session_err) = initial_err {
-        eprintln!("owo-printd: printer '{printer_id}' session error: {session_err:?}");
-        if matches!(session_err, MqttSessionError::LocalNetworkDenied(_)) && !reported_denied {
-            reported_denied = true;
-            let _ = report_local_network_permission_best_effort(
-                &socket_path,
-                LocalNetworkStatus::Denied,
-                Duration::from_secs(1),
-            )
-            .await;
-        }
-        if matches!(session_err, MqttSessionError::TlsPinMismatch { .. }) {
-            return;
-        }
-    }
-    while err_rx.changed().await.is_ok() {
-        let next_err = err_rx.borrow().clone();
-        if let Some(session_err) = next_err {
+    // Monitor async session errors and post-denial recovery without competing with
+    // BambuMqttClient's internal reconnect loop.
+    loop {
+        let session_err = err_rx.borrow_and_update().clone();
+        if let Some(session_err) = session_err {
             eprintln!("owo-printd: printer '{printer_id}' session error: {session_err:?}");
             if matches!(session_err, MqttSessionError::LocalNetworkDenied(_)) && !reported_denied {
                 reported_denied = true;
@@ -1145,6 +1119,27 @@ async fn connect_printer_resilient(
             }
             if matches!(session_err, MqttSessionError::TlsPinMismatch { .. }) {
                 return;
+            }
+        }
+        tokio::select! {
+            res = err_rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+            }
+            res = telemetry_rx.changed(), if reported_denied => {
+                if res.is_err() {
+                    return;
+                }
+                if telemetry_rx.borrow_and_update().is_some() {
+                    reported_denied = false;
+                    let _ = report_local_network_permission_best_effort(
+                        &socket_path,
+                        LocalNetworkStatus::Granted,
+                        Duration::from_secs(1),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1365,46 +1360,48 @@ fn main() -> ExitCode {
     };
 
     let exit_res = rt.block_on(async {
-        let preflight_task = first_lan_target.map(|addr| {
-            let sock = socket_path.clone();
+        // Coordinate bounded Sequoia Local Network preflight before spawning printer connect loops
+        // inside one background task so `connect_and_run` registers with `owod` immediately while
+        // preventing startup `auth.perm_report` status races.
+        let startup_backends = configured_backends.clone();
+        let startup_sock = socket_path.clone();
+        let startup_task = (!startup_backends.is_empty()).then(|| {
             tokio::spawn(async move {
-                let report = preflight_local_network(addr, DEFAULT_PREFLIGHT_TIMEOUT).await;
-                if report.status == LocalNetworkStatus::Denied {
-                    eprintln!(
-                        "owo-printd: {}",
-                        PrintError::LocalNetworkDenied(report.detail.clone())
-                    );
+                if let Some(addr) = first_lan_target {
+                    let report = preflight_local_network(addr, DEFAULT_PREFLIGHT_TIMEOUT).await;
+                    if report.status == LocalNetworkStatus::Denied {
+                        eprintln!(
+                            "owo-printd: {}",
+                            PrintError::LocalNetworkDenied(report.detail.clone())
+                        );
+                    }
+                    // Let the primary `connect_and_run` owod session establish before opening an
+                    // auxiliary `auth.perm_report` client connection.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = report_local_network_permission_best_effort(
+                        &startup_sock,
+                        report.status,
+                        Duration::from_secs(1),
+                    )
+                    .await;
                 }
-                // Let the primary `connect_and_run` owod session establish before opening an
-                // auxiliary `auth.perm_report` client connection.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let _ = report_local_network_permission_best_effort(
-                    &sock,
-                    report.status,
-                    Duration::from_secs(1),
-                )
-                .await;
+
+                let mut connect_tasks = JoinSet::new();
+                for (id, target_addr, backend) in startup_backends {
+                    connect_tasks.spawn(connect_printer_resilient(
+                        id,
+                        target_addr,
+                        startup_sock.clone(),
+                        backend,
+                    ));
+                }
+                while connect_tasks.join_next().await.is_some() {}
             })
         });
 
-        let connect_tasks: Vec<JoinHandle<()>> = configured_backends
-            .iter()
-            .map(|(id, target_addr, backend)| {
-                tokio::spawn(connect_printer_resilient(
-                    id.clone(),
-                    target_addr.clone(),
-                    socket_path.clone(),
-                    Arc::clone(backend),
-                ))
-            })
-            .collect();
-
         let daemon_res = connect_and_run(&socket_path, service).await;
 
-        if let Some(handle) = preflight_task {
-            handle.abort();
-        }
-        for handle in connect_tasks {
+        if let Some(handle) = startup_task {
             handle.abort();
         }
         for (_, _, backend) in &configured_backends {
@@ -1413,6 +1410,9 @@ fn main() -> ExitCode {
 
         daemon_res
     });
+
+    // Never stall SIGTERM exit waiting for an aborted blocking NWConnection preflight thread.
+    rt.shutdown_timeout(Duration::from_millis(250));
 
     match exit_res {
         Ok(()) => ExitCode::SUCCESS,

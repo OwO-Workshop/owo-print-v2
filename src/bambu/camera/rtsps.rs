@@ -25,7 +25,7 @@ use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config};
 use crate::bambu::transport::{map_handshake_error, read_bounded_utf8_line};
 use crate::core::{
     AccessCode, CameraFrame, CameraFrameFormat, CameraFrameStream, PrintError,
-    is_local_network_denied_io, translate_lan_io_error,
+    local_network_denied_message_for_io,
 };
 use crate::shm_camera::ShmCameraWriter;
 
@@ -158,10 +158,10 @@ pub(crate) async fn start_rtsps_stream(
                     .to_owned(),
             ));
         }
-        Ok(Err(err)) if is_local_network_denied_io(&err) => {
-            return Err(translate_lan_io_error(err, &config.addr.to_string()));
-        }
         Ok(Err(err)) => {
+            if let Some(msg) = local_network_denied_message_for_io(&err, &config.addr.to_string()) {
+                return Err(PrintError::LocalNetworkDenied(msg));
+            }
             return Err(PrintError::ProtocolError(format!(
                 "RTSPS TCP connect failed: {err}"
             )));

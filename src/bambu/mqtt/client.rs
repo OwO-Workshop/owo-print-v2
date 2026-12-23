@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rumqttc::{
     AsyncClient, ConnectReturnCode, ConnectionError, Event, EventLoop, MqttOptions, Packet, QoS,
-    TlsConfiguration, Transport,
+    TlsConfiguration, TlsError, Transport,
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::time::{sleep, timeout};
@@ -24,8 +24,7 @@ use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config, parse_sha25
 use crate::bambu::transport::spawn_utility_thread;
 use crate::core::{
     CredentialStore, LanSocketAddr, PrintError, PrinterCommand, PrinterModel, PrinterTelemetry,
-    format_local_network_denied_message, is_local_network_denied_io, translate_lan_io_error,
-    validate_printer_serial,
+    local_network_denied_message_for_io, validate_printer_serial,
 };
 
 const MQTT_CHANNEL_CAPACITY: usize = 32;
@@ -561,9 +560,11 @@ async fn await_initial_connack(
                             actual: mismatch.actual,
                         });
                     }
-                    if let ConnectionError::Io(io_err) = err {
-                        if is_local_network_denied_io(&io_err) {
-                            return Err(translate_lan_io_error(io_err, target));
+                    if let ConnectionError::Io(io_err) | ConnectionError::Tls(TlsError::Io(io_err)) =
+                        err
+                    {
+                        if let Some(msg) = local_network_denied_message_for_io(&io_err, target) {
+                            return Err(PrintError::LocalNetworkDenied(msg));
                         }
                         return Err(PrintError::ProtocolError(format!(
                             "MQTT TLS connection failed: {io_err}"
@@ -750,14 +751,14 @@ fn spawn_event_loop(
                         }
 
                         let session_err = match err {
-                            ConnectionError::Io(io_err) if is_local_network_denied_io(&io_err) => {
-                                let cause = match io_err.raw_os_error() {
-                                    Some(code) => format!("errno {code}: {io_err}"),
-                                    None => io_err.to_string(),
-                                };
-                                MqttSessionError::LocalNetworkDenied(
-                                    format_local_network_denied_message(&ctx.target, &cause),
-                                )
+                            ConnectionError::Io(io_err)
+                            | ConnectionError::Tls(TlsError::Io(io_err)) => {
+                                match local_network_denied_message_for_io(&io_err, &ctx.target) {
+                                    Some(msg) => MqttSessionError::LocalNetworkDenied(msg),
+                                    None => MqttSessionError::ProtocolError(format!(
+                                        "MQTT connection interrupted: {io_err}"
+                                    )),
+                                }
                             }
                             other => MqttSessionError::ProtocolError(format!(
                                 "MQTT connection interrupted: {other}"
@@ -838,6 +839,7 @@ fn is_initial_status_fatal(err: &MqttSessionError) -> bool {
     matches!(
         err,
         MqttSessionError::DeveloperModeRequired(_)
+            | MqttSessionError::LocalNetworkDenied(_)
             | MqttSessionError::TlsPinMismatch { .. }
             | MqttSessionError::CommandFailed { .. }
     )
@@ -845,4 +847,19 @@ fn is_initial_status_fatal(err: &MqttSessionError) -> bool {
 
 fn next_sequence_id(counter: &AtomicU64) -> u64 {
     counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_status_treats_local_network_denied_as_fatal() {
+        assert!(is_initial_status_fatal(&MqttSessionError::LocalNetworkDenied(
+            "blocked".to_owned()
+        )));
+        assert!(!is_initial_status_fatal(&MqttSessionError::ProtocolError(
+            "transient".to_owned()
+        )));
+    }
 }
