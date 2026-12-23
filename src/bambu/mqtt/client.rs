@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rumqttc::{
-    AsyncClient, ConnectReturnCode, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration,
-    Transport,
+    AsyncClient, ConnectReturnCode, ConnectionError, Event, EventLoop, MqttOptions, Packet, QoS,
+    TlsConfiguration, TlsError, Transport,
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::time::{sleep, timeout};
@@ -24,7 +24,7 @@ use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config, parse_sha25
 use crate::bambu::transport::spawn_utility_thread;
 use crate::core::{
     CredentialStore, LanSocketAddr, PrintError, PrinterCommand, PrinterModel, PrinterTelemetry,
-    validate_printer_serial,
+    local_network_denied_message_for_io, validate_printer_serial,
 };
 
 const MQTT_CHANNEL_CAPACITY: usize = 32;
@@ -39,6 +39,7 @@ static CLIENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MqttSessionError {
     DeveloperModeRequired(String),
+    LocalNetworkDenied(String),
     TlsPinMismatch { expected: String, actual: String },
     CommandFailed {
         command: Option<String>,
@@ -54,6 +55,7 @@ impl MqttSessionError {
     pub fn to_print_error(&self) -> PrintError {
         match self {
             Self::DeveloperModeRequired(msg) => PrintError::DeveloperModeRequired(msg.clone()),
+            Self::LocalNetworkDenied(msg) => PrintError::LocalNetworkDenied(msg.clone()),
             Self::TlsPinMismatch { expected, actual } => PrintError::TlsPinMismatch {
                 expected: expected.clone(),
                 actual: actual.clone(),
@@ -67,7 +69,7 @@ impl MqttSessionError {
 impl fmt::Display for MqttSessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DeveloperModeRequired(msg) => f.write_str(msg),
+            Self::DeveloperModeRequired(msg) | Self::LocalNetworkDenied(msg) => f.write_str(msg),
             Self::TlsPinMismatch { expected, actual } => {
                 write!(
                     f,
@@ -323,6 +325,7 @@ impl BambuMqttClient {
                 eventloop,
                 client: client.clone(),
                 verifier: Arc::clone(&verifier),
+                target: self.config.addr.to_string(),
                 report_topic: self.report_topic.clone(),
                 request_topic: self.request_topic.clone(),
                 model: self.config.model.clone(),
@@ -502,6 +505,7 @@ struct EventLoopContext {
     eventloop: EventLoop,
     client: AsyncClient,
     verifier: Arc<PinnedLanCertVerifier>,
+    target: String,
     report_topic: String,
     request_topic: String,
     model: PrinterModel,
@@ -516,6 +520,7 @@ struct EventLoopContext {
 async fn await_initial_connack(
     eventloop: &mut EventLoop,
     verifier: &PinnedLanCertVerifier,
+    target: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), PrintError> {
     let connect_future = async {
@@ -554,6 +559,16 @@ async fn await_initial_connack(
                             expected: mismatch.expected,
                             actual: mismatch.actual,
                         });
+                    }
+                    if let ConnectionError::Io(io_err) | ConnectionError::Tls(TlsError::Io(io_err)) =
+                        err
+                    {
+                        if let Some(msg) = local_network_denied_message_for_io(&io_err, target) {
+                            return Err(PrintError::LocalNetworkDenied(msg));
+                        }
+                        return Err(PrintError::ProtocolError(format!(
+                            "MQTT TLS connection failed: {io_err}"
+                        )));
                     }
                     return Err(PrintError::ProtocolError(format!(
                         "MQTT TLS connection failed: {err}"
@@ -614,9 +629,13 @@ fn spawn_event_loop(
         };
 
         runtime.block_on(async move {
-            let connack =
-                await_initial_connack(&mut ctx.eventloop, &ctx.verifier, &mut ctx.shutdown_rx)
-                    .await;
+            let connack = await_initial_connack(
+                &mut ctx.eventloop,
+                &ctx.verifier,
+                &ctx.target,
+                &mut ctx.shutdown_rx,
+            )
+            .await;
             let ok = connack.is_ok();
             if connack_tx.send(connack).is_err() || !ok {
                 return;
@@ -731,10 +750,21 @@ fn spawn_event_loop(
                             break;
                         }
 
-                        ctx.error_tx
-                            .send_replace(Some(MqttSessionError::ProtocolError(format!(
-                                "MQTT connection interrupted: {err}"
-                            ))));
+                        let session_err = match err {
+                            ConnectionError::Io(io_err)
+                            | ConnectionError::Tls(TlsError::Io(io_err)) => {
+                                match local_network_denied_message_for_io(&io_err, &ctx.target) {
+                                    Some(msg) => MqttSessionError::LocalNetworkDenied(msg),
+                                    None => MqttSessionError::ProtocolError(format!(
+                                        "MQTT connection interrupted: {io_err}"
+                                    )),
+                                }
+                            }
+                            other => MqttSessionError::ProtocolError(format!(
+                                "MQTT connection interrupted: {other}"
+                            )),
+                        };
+                        ctx.error_tx.send_replace(Some(session_err));
 
                         let delay = Duration::from_millis(backoff_ms);
                         backoff_ms = backoff_ms.saturating_mul(2).min(ctx.max_backoff_ms);
@@ -809,6 +839,7 @@ fn is_initial_status_fatal(err: &MqttSessionError) -> bool {
     matches!(
         err,
         MqttSessionError::DeveloperModeRequired(_)
+            | MqttSessionError::LocalNetworkDenied(_)
             | MqttSessionError::TlsPinMismatch { .. }
             | MqttSessionError::CommandFailed { .. }
     )
@@ -816,4 +847,19 @@ fn is_initial_status_fatal(err: &MqttSessionError) -> bool {
 
 fn next_sequence_id(counter: &AtomicU64) -> u64 {
     counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_status_treats_local_network_denied_as_fatal() {
+        assert!(is_initial_status_fatal(&MqttSessionError::LocalNetworkDenied(
+            "blocked".to_owned()
+        )));
+        assert!(!is_initial_status_fatal(&MqttSessionError::ProtocolError(
+            "transient".to_owned()
+        )));
+    }
 }

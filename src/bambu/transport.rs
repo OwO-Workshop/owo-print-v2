@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::time::timeout;
 
 use crate::bambu::tls::handshake_pin_mismatch;
-use crate::core::{AccessCode, CredentialStore, PrintError};
+use crate::core::{AccessCode, CredentialStore, PrintError, local_network_denied_message_for_io};
 
 pub(crate) fn load_access_code(
     credentials: &dyn CredentialStore,
@@ -22,13 +22,16 @@ pub(crate) fn load_access_code(
 }
 
 pub(crate) fn map_handshake_error(context: &str, err: &std::io::Error) -> PrintError {
-    match handshake_pin_mismatch(err) {
-        Some(m) => PrintError::TlsPinMismatch {
+    if let Some(m) = handshake_pin_mismatch(err) {
+        return PrintError::TlsPinMismatch {
             expected: m.expected,
             actual: m.actual,
-        },
-        None => PrintError::ProtocolError(format!("{context}: {err}")),
+        };
     }
+    if let Some(msg) = local_network_denied_message_for_io(err, context) {
+        return PrintError::LocalNetworkDenied(msg);
+    }
+    PrintError::ProtocolError(format!("{context}: {err}"))
 }
 
 pub(crate) async fn read_bounded_utf8_line<R: AsyncRead + Unpin>(

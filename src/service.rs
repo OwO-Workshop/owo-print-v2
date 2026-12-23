@@ -422,6 +422,8 @@ pub enum ServiceError {
     MethodNotFound(String),
     #[error("unavailable: {0}")]
     NotFound(String),
+    #[error("policy_denied: {0}")]
+    PolicyDenied(String),
     #[error("failed: {0}")]
     Failed(String),
 }
@@ -434,7 +436,18 @@ impl ServiceError {
             Self::InvalidParams(_) => "INVALID_PARAMS",
             Self::MethodNotFound(_) => "METHOD_NOT_FOUND",
             Self::NotFound(_) => "UNAVAILABLE",
+            Self::PolicyDenied(_) => "POLICY_DENIED",
             Self::Failed(_) => "INTERNAL_ERROR",
+        }
+    }
+
+    /// Maps a backend [`crate::core::error::PrintError`] into a wire [`ServiceError`], preserving
+    /// `POLICY_DENIED` for macOS Local Network privacy blocks.
+    #[must_use]
+    pub fn from_print_error(err: crate::core::error::PrintError) -> Self {
+        match err {
+            crate::core::error::PrintError::LocalNetworkDenied(msg) => Self::PolicyDenied(msg),
+            other => Self::Failed(other.to_string()),
         }
     }
 }
@@ -992,7 +1005,7 @@ impl PrintService {
                     Box::new(|_, _| {}),
                 )
                 .await
-                .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                .map_err(ServiceError::from_print_error)?;
             uploaded.project_url
         } else {
             file_arg.to_owned()
@@ -1012,7 +1025,7 @@ impl PrintService {
                 timelapse: false,
             }))
             .await
-            .map_err(|e| ServiceError::Failed(e.to_string()))?;
+            .map_err(ServiceError::from_print_error)?;
 
         let mut out = Map::new();
         out.insert("status".to_owned(), Value::String("started".to_owned()));
@@ -1037,7 +1050,7 @@ impl PrintService {
             .backend
             .send_command(cmd)
             .await
-            .map_err(|e| ServiceError::Failed(e.to_string()))?;
+            .map_err(ServiceError::from_print_error)?;
         let mut out = Map::new();
         out.insert("status".to_owned(), Value::String(status_label.to_owned()));
         out.insert("printer_id".to_owned(), Value::String(entry.id.clone()));
@@ -1100,7 +1113,7 @@ impl PrintService {
                     target_c,
                 })
                 .await
-                .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                .map_err(ServiceError::from_print_error)?;
             applied.insert("nozzle_c".to_owned(), json!(target_c));
         }
         if let Some(target_c) = bed_target {
@@ -1108,7 +1121,7 @@ impl PrintService {
                 .backend
                 .send_command(PrinterCommand::SetBedTemp { target_c })
                 .await
-                .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                .map_err(ServiceError::from_print_error)?;
             applied.insert("bed_c".to_owned(), json!(target_c));
         }
         if let Some(target_c) = chamber_target {
@@ -1116,7 +1129,7 @@ impl PrintService {
                 .backend
                 .send_command(PrinterCommand::SetChamberTemp { target_c })
                 .await
-                .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                .map_err(ServiceError::from_print_error)?;
             applied.insert("chamber_c".to_owned(), json!(target_c));
         }
         applied.insert("printer_id".to_owned(), Value::String(entry.id.clone()));
@@ -1147,7 +1160,7 @@ impl PrintService {
             .backend
             .send_command(PrinterCommand::SetSpeedProfile(profile))
             .await
-            .map_err(|e| ServiceError::Failed(e.to_string()))?;
+            .map_err(ServiceError::from_print_error)?;
         let mut out = Map::new();
         out.insert("printer_id".to_owned(), Value::String(entry.id.clone()));
         out.insert("speed".to_owned(), json!(profile));
@@ -1173,7 +1186,7 @@ impl PrintService {
                 mode: mode.clone(),
             })
             .await
-            .map_err(|e| ServiceError::Failed(e.to_string()))?;
+            .map_err(ServiceError::from_print_error)?;
         let mut out = Map::new();
         out.insert("printer_id".to_owned(), Value::String(entry.id.clone()));
         out.insert("chamber_light".to_owned(), json!(mode));
@@ -1566,6 +1579,7 @@ mod tests {
             (ServiceError::InvalidParams("bad".to_owned()), "INVALID_PARAMS"),
             (ServiceError::MethodNotFound("nope".to_owned()), "METHOD_NOT_FOUND"),
             (ServiceError::NotFound("missing".to_owned()), "UNAVAILABLE"),
+            (ServiceError::PolicyDenied("blocked".to_owned()), "POLICY_DENIED"),
             (ServiceError::Failed("boom".to_owned()), "INTERNAL_ERROR"),
         ];
         for (err, expected) in cases {

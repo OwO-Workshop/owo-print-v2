@@ -36,7 +36,7 @@ use crate::bambu::transport::{
 };
 use crate::core::{
     CredentialStore, LanSocketAddr, PrintError, ProgressCallback, UploadTarget,
-    UploadedProjectFile, validate_printer_serial,
+    UploadedProjectFile, translate_lan_io_error, validate_printer_serial,
 };
 
 const FTPS_SESSION_CACHE_CAPACITY: usize = 32;
@@ -280,7 +280,8 @@ impl BambuFtpsUploader {
                 "timed out connecting to FTPS control port {}",
                 self.config.addr
             ))
-        })??;
+        })?
+        .map_err(|err| translate_lan_io_error(err, &self.config.addr.to_string()))?;
 
         let ctrl_tls = timeout(
             self.config.io_timeout,
@@ -368,7 +369,8 @@ impl BambuFtpsUploader {
             PrintError::ProtocolError(format!(
                 "timed out connecting to FTPS PASV data port {data_addr}"
             ))
-        })??;
+        })?
+        .map_err(|err| translate_lan_io_error(err, &data_addr.to_string()))?;
 
         let stage = transfer_cmd.split_whitespace().next().unwrap_or("transfer");
         let reply = send_ftp_command(ctrl, transfer_cmd.as_bytes(), self.config.io_timeout).await?;
