@@ -391,7 +391,6 @@ fn pump_rgba_reader_to_shm<R: Read>(
     writer: &ShmCameraWriter,
     stopping: &AtomicBool,
     frame_tx: &mpsc::Sender<Result<CameraFrame, PrintError>>,
-    #[cfg(test)] mut on_frame_buf: Option<&mut dyn FnMut(*const u8, usize)>,
 ) -> Option<String> {
     let mut frame_buf = vec![0u8; spec.frame_len];
     let mut logged_write_err = false;
@@ -405,10 +404,6 @@ fn pump_rgba_reader_to_shm<R: Read>(
                 if stopping.load(Ordering::Acquire) || frame_tx.is_closed() {
                     return None;
                 }
-                #[cfg(test)]
-                if let Some(ref mut cb) = on_frame_buf {
-                    cb(frame_buf.as_ptr(), frame_buf.capacity());
-                }
                 if let Err(err) = writer.write_frame(
                     spec.width,
                     spec.height,
@@ -418,9 +413,6 @@ fn pump_rgba_reader_to_shm<R: Read>(
                 {
                     eprintln!("owo-printd: SHM camera write skipped: {err}");
                     logged_write_err = true;
-                }
-                if frame_tx.is_closed() {
-                    return None;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
@@ -581,8 +573,6 @@ fn spawn_videotoolbox_decoder_process(
                     &writer,
                     &stopping,
                     &frame_tx,
-                    #[cfg(test)]
-                    None,
                 ),
                 (Some(spec), None) => loop {
                     let mut frame_buf = vec![0u8; spec.frame_len];
@@ -748,6 +738,30 @@ mod tests {
         Ok(())
     }
 
+    struct ReusedBufCheckingReader {
+        frame_len: usize,
+        total_frames: u8,
+        emitted: u8,
+        observed_ptrs: Vec<usize>,
+        saw_previous_contents: bool,
+    }
+
+    impl Read for ReusedBufCheckingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.emitted >= self.total_frames {
+                return Ok(0);
+            }
+            assert_eq!(buf.len(), self.frame_len);
+            if self.emitted > 0 && buf.iter().all(|&b| b == self.emitted) {
+                self.saw_previous_contents = true;
+            }
+            self.observed_ptrs.push(buf.as_ptr() as usize);
+            self.emitted += 1;
+            buf.fill(self.emitted);
+            Ok(self.frame_len)
+        }
+    }
+
     #[test]
     fn rgba_shm_sink_reuses_single_buffer_across_all_frames() -> Result<(), PrintError> {
         let dir = std::env::temp_dir().join(format!(
@@ -758,22 +772,22 @@ mod tests {
         let width = 4u32;
         let height = 2u32;
         let frame_len = (width as usize) * (height as usize) * 4;
-        let frame_count = 12usize;
+        let frame_count = 12u8;
 
-        let mut stream_bytes = Vec::with_capacity(frame_len * frame_count);
-        for idx in 1u8..=(frame_count as u8) {
-            stream_bytes.extend(std::iter::repeat_n(idx, frame_len));
-        }
-
-        let writer = ShmCameraWriter::create_in(&dir, crate::shm_camera::OWOR_HEADER_BYTES + frame_len)?;
+        let writer =
+            ShmCameraWriter::create_in(&dir, crate::shm_camera::OWOR_HEADER_BYTES + frame_len)?;
         let stopping = AtomicBool::new(false);
         let (tx, _rx) = mpsc::channel(1);
-        let mut cursor = io::Cursor::new(stream_bytes);
-        let mut observed_buffers = Vec::with_capacity(frame_count);
-        let mut record = |ptr: *const u8, cap: usize| observed_buffers.push((ptr as usize, cap));
+        let mut reader = ReusedBufCheckingReader {
+            frame_len,
+            total_frames: frame_count,
+            emitted: 0,
+            observed_ptrs: Vec::with_capacity(usize::from(frame_count)),
+            saw_previous_contents: false,
+        };
 
         let exit_reason = pump_rgba_reader_to_shm(
-            &mut cursor,
+            &mut reader,
             RgbaFrameSpec {
                 width,
                 height,
@@ -782,22 +796,61 @@ mod tests {
             &writer,
             &stopping,
             &tx,
-            Some(&mut record),
         );
         assert!(exit_reason.is_some());
-        assert_eq!(observed_buffers.len(), frame_count);
+        assert_eq!(reader.observed_ptrs.len(), usize::from(frame_count));
         assert!(
-            observed_buffers.windows(2).all(|pair| pair[0] == pair[1]),
-            "RGBA decoder buffer was reallocated across frames: {observed_buffers:?}"
+            reader.observed_ptrs.windows(2).all(|pair| pair[0] == pair[1]),
+            "RGBA decoder buffer was reallocated across frames: {:?}",
+            reader.observed_ptrs
         );
-        assert_eq!(writer.seq(), (frame_count as u64) * 2);
+        assert!(
+            reader.saw_previous_contents,
+            "RGBA decoder buffer was freshly zeroed instead of reused across frames"
+        );
+        assert_eq!(writer.seq(), u64::from(frame_count) * 2);
 
         let latest = writer
             .read_latest_frame()
             .ok_or_else(|| PrintError::ProtocolError("missing latest SHM frame".to_owned()))?;
         assert_eq!(latest.width, width);
         assert_eq!(latest.height, height);
-        assert_eq!(latest.rgba, vec![frame_count as u8; frame_len]);
+        assert_eq!(latest.rgba, vec![frame_count; frame_len]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rgba_shm_sink_stops_cleanly_on_cancellation_without_error() -> Result<(), PrintError> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-printd-decoder-shm-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spec = RgbaFrameSpec {
+            width: 2,
+            height: 1,
+            frame_len: 8,
+        };
+        let writer =
+            ShmCameraWriter::create_in(&dir, crate::shm_camera::OWOR_HEADER_BYTES + spec.frame_len)?;
+
+        // Case 1: stopping flag already set prevents any writes and returns None.
+        let stopping = AtomicBool::new(true);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut bytes = io::Cursor::new(vec![0xABu8; spec.frame_len * 4]);
+        let res = pump_rgba_reader_to_shm(&mut bytes, spec, &writer, &stopping, &tx);
+        assert!(res.is_none());
+        assert_eq!(writer.seq(), 0);
+
+        // Case 2: dropped receiver closes frame_tx and exits cleanly without emitting an error.
+        let stopping = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let res = pump_rgba_reader_to_shm(&mut bytes, spec, &writer, &stopping, &tx);
+        assert!(res.is_none());
+        assert_eq!(writer.seq(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

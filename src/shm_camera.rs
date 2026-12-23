@@ -451,33 +451,39 @@ impl Drop for ShmCameraWriter {
 /// the stream ends, or a stream error occurs. Dropping `frames` on exit signals upstream
 /// RTSPS teardown and `ffmpeg` termination.
 pub async fn pump_camera_stream_to_shm(
+    frames: CameraFrameStream,
+    writer: Arc<ShmCameraWriter>,
+    cancel: watch::Receiver<bool>,
+) -> Result<u64, PrintError> {
+    let start_seq = writer.seq();
+    pump_camera_stream_to_shm_from_seq(frames, writer, cancel, start_seq).await
+}
+
+pub(crate) async fn pump_camera_stream_to_shm_from_seq(
     mut frames: CameraFrameStream,
     writer: Arc<ShmCameraWriter>,
     mut cancel: watch::Receiver<bool>,
+    start_seq: u64,
 ) -> Result<u64, PrintError> {
-    let start_seq = writer.seq();
-    let mut written: u64 = 0;
     let mut logged_write_err = false;
-    let total_written = |channel_written: u64, writer: &ShmCameraWriter| {
-        channel_written.max((writer.seq() / 2).saturating_sub(start_seq / 2))
-    };
+    let total_written = || (writer.seq() / 2).saturating_sub(start_seq / 2);
 
     loop {
         if *cancel.borrow() {
-            return Ok(total_written(written, &writer));
+            return Ok(total_written());
         }
 
         let next = tokio::select! {
             biased;
             res = cancel.wait_for(|&v| v) => {
                 let _ = res;
-                return Ok(total_written(written, &writer));
+                return Ok(total_written());
             }
             item = frames.recv() => item,
         };
 
         match next {
-            None => return Ok(total_written(written, &writer)),
+            None => return Ok(total_written()),
             Some(Err(err)) => return Err(err),
             Some(Ok(frame)) => {
                 if frame.format != CameraFrameFormat::Rgba {
@@ -486,16 +492,12 @@ pub async fn pump_camera_stream_to_shm(
                 let (Some(width), Some(height)) = (frame.width, frame.height) else {
                     continue;
                 };
-                match writer.write_frame(width, height, frame.timestamp_ms, &frame.bytes) {
-                    Ok(_) => {
-                        written = written.saturating_add(1);
-                    }
-                    Err(err) => {
-                        if !logged_write_err {
-                            eprintln!("owo-printd: SHM camera write skipped: {err}");
-                            logged_write_err = true;
-                        }
-                    }
+                if let Err(err) =
+                    writer.write_frame(width, height, frame.timestamp_ms, &frame.bytes)
+                    && !logged_write_err
+                {
+                    eprintln!("owo-printd: SHM camera write skipped: {err}");
+                    logged_write_err = true;
                 }
             }
         }
@@ -716,6 +718,42 @@ mod tests {
                 .is_err()
         );
         assert_eq!(writer.seq(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pump_camera_stream_to_shm_counts_direct_shm_writes_and_stops_on_cancel()
+    -> Result<(), PrintError> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-printd-shm-direct-pump-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let writer = Arc::new(ShmCameraWriter::create_in(&dir, 4096)?);
+        let start_seq = writer.seq();
+
+        // Simulate a direct-SHM decoder writing frames before and during pump execution without
+        // sending Ok(CameraFrame) items over the channel.
+        writer.write_frame(2, 1, 10, &[1u8; 8])?;
+        let (_tx, rx) = tokio::sync::mpsc::channel(2);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let pump = tokio::spawn(pump_camera_stream_to_shm_from_seq(
+            rx,
+            Arc::clone(&writer),
+            cancel_rx,
+            start_seq,
+        ));
+        writer.write_frame(2, 1, 20, &[2u8; 8])?;
+        writer.write_frame(2, 1, 30, &[3u8; 8])?;
+        cancel_tx.send_replace(true);
+
+        let written = pump
+            .await
+            .map_err(|err| PrintError::ProtocolError(format!("pump join failed: {err}")))??;
+        assert_eq!(written, 3);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

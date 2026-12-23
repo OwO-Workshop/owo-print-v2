@@ -21,6 +21,7 @@ use crate::bambu::mqtt::{
     MQTT_KEEP_ALIVE_SECS, MQTT_MAX_PACKET_BYTES, report_topic, request_topic,
 };
 use crate::bambu::tls::{PinnedLanCertVerifier, build_lan_tls_config, parse_sha256_hex};
+use crate::bambu::transport::spawn_utility_thread;
 use crate::core::{
     CredentialStore, LanSocketAddr, PrintError, PrinterCommand, PrinterModel, PrinterTelemetry,
     validate_printer_serial,
@@ -29,50 +30,10 @@ use crate::core::{
 const MQTT_CHANNEL_CAPACITY: usize = 32;
 const INITIAL_CONNECT_TIMEOUT_SECS: u64 = 10;
 const INITIAL_STATUS_TIMEOUT_MS: u64 = 5_000;
+const MQTT_SHUTDOWN_JOIN_TIMEOUT_MS: u64 = 500;
 const MAX_MQTT_KEEP_ALIVE_SECS: u64 = u16::MAX as u64;
 
 static CLIENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(target_os = "macos")]
-pub(crate) const QOS_CLASS_UTILITY: libc::c_uint = 0x11;
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn pthread_set_qos_class_self_np(
-        qos_class: libc::c_uint,
-        relative_priority: libc::c_int,
-    ) -> libc::c_int;
-
-    #[cfg(test)]
-    fn pthread_get_qos_class_np(
-        thread: libc::pthread_t,
-        qos_class: *mut libc::c_uint,
-        relative_priority: *mut libc::c_int,
-    ) -> libc::c_int;
-}
-
-/// Pins the current OS thread to macOS `QOS_CLASS_UTILITY` so background MQTT/FTPS
-/// workers schedule on Apple Silicon Efficiency cores. No-op on non-macOS targets.
-pub(crate) fn pin_current_thread_utility_qos() {
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's QoS
-        // class using the documented `QOS_CLASS_UTILITY` (`0x11`) enum constant.
-        let rc = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
-        if rc != 0 {
-            eprintln!("owo-printd: failed to pin worker thread to QOS_CLASS_UTILITY (errno={rc})");
-        }
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn current_thread_qos_class() -> Result<libc::c_uint, libc::c_int> {
-    let mut qos: libc::c_uint = 0;
-    let mut rel_prio: libc::c_int = 0;
-    // SAFETY: `pthread_self()` returns the calling thread handle and both out-pointers are valid.
-    let rc = unsafe { pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel_prio) };
-    if rc == 0 { Ok(qos) } else { Err(rc) }
-}
 
 /// Typed asynchronous error observed by the background MQTT event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +171,18 @@ struct ActiveSession {
     client: AsyncClient,
     verifier: Arc<PinnedLanCertVerifier>,
     shutdown_tx: watch::Sender<bool>,
+    done_rx: Option<oneshot::Receiver<()>>,
     task: std::thread::JoinHandle<()>,
+}
+
+impl ActiveSession {
+    async fn shutdown(mut self) {
+        let _ = self.client.try_disconnect();
+        self.shutdown_tx.send_replace(true);
+        if let Some(done_rx) = self.done_rx.take() {
+            let _ = timeout(Duration::from_millis(MQTT_SHUTDOWN_JOIN_TIMEOUT_MS), done_rx).await;
+        }
+    }
 }
 
 impl Drop for ActiveSession {
@@ -345,6 +317,7 @@ impl BambuMqttClient {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (connack_tx, connack_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
         let task = spawn_event_loop(
             EventLoopContext {
                 eventloop,
@@ -361,12 +334,14 @@ impl BambuMqttClient {
                 max_backoff_ms: self.config.max_reconnect_backoff_ms,
             },
             connack_tx,
+            done_tx,
         )?;
 
         let session = ActiveSession {
             client: client.clone(),
             verifier: Arc::clone(&verifier),
             shutdown_tx,
+            done_rx: Some(done_rx),
             task,
         };
 
@@ -391,8 +366,8 @@ impl BambuMqttClient {
         )
         .await
         {
-            let _ = session.client.try_disconnect();
-            drop(session);
+            session.shutdown().await;
+            self.telemetry_tx.send_replace(None);
             return Err(err);
         }
 
@@ -403,8 +378,7 @@ impl BambuMqttClient {
         )
         .await
         {
-            let _ = session.client.try_disconnect();
-            drop(session);
+            session.shutdown().await;
             self.telemetry_tx.send_replace(None);
             return Err(err);
         }
@@ -428,9 +402,7 @@ impl BambuMqttClient {
         };
 
         if let Some(session) = active {
-            let _ = session.client.try_disconnect();
-            session.shutdown_tx.send_replace(true);
-            drop(session);
+            session.shutdown().await;
         }
 
         self.telemetry_tx.send_replace(None);
@@ -621,26 +593,13 @@ async fn subscribe_and_pushall(
     Ok(())
 }
 
-fn spawn_mqtt_worker_thread<F>(
-    f: F,
-) -> Result<std::thread::JoinHandle<()>, PrintError>
-where
-    F: FnOnce() + Send + 'static,
-{
-    std::thread::Builder::new()
-        .name("owo-mqtt-loop".to_owned())
-        .spawn(move || {
-            pin_current_thread_utility_qos();
-            f();
-        })
-        .map_err(|err| PrintError::ProtocolError(format!("failed spawning MQTT worker thread: {err}")))
-}
-
 fn spawn_event_loop(
     mut ctx: EventLoopContext,
     connack_tx: oneshot::Sender<Result<(), PrintError>>,
+    done_tx: oneshot::Sender<()>,
 ) -> Result<std::thread::JoinHandle<()>, PrintError> {
-    spawn_mqtt_worker_thread(move || {
+    spawn_utility_thread("owo-mqtt-loop", move || {
+        let _done = done_tx;
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -659,8 +618,7 @@ fn spawn_event_loop(
                 await_initial_connack(&mut ctx.eventloop, &ctx.verifier, &mut ctx.shutdown_rx)
                     .await;
             let ok = connack.is_ok();
-            let _ = connack_tx.send(connack);
-            if !ok {
+            if connack_tx.send(connack).is_err() || !ok {
                 return;
             }
 
@@ -682,6 +640,10 @@ fn spawn_event_loop(
                     res = ctx.eventloop.poll() => res,
                 };
 
+                if *ctx.shutdown_rx.borrow() {
+                    break;
+                }
+
                 match poll_result {
                     Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                         backoff_ms = ctx.initial_backoff_ms;
@@ -692,6 +654,7 @@ fn spawn_event_loop(
                             let sequence_id = Arc::clone(&ctx.sequence_id);
                             let model = ctx.model.clone();
                             let error_tx = ctx.error_tx.clone();
+                            let shutdown_rx = ctx.shutdown_rx.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = subscribe_and_pushall(
                                     &client,
@@ -701,6 +664,7 @@ fn spawn_event_loop(
                                     &model,
                                 )
                                 .await
+                                    && !*shutdown_rx.borrow()
                                 {
                                     error_tx.send_replace(Some(MqttSessionError::ProtocolError(
                                         err.to_string(),
@@ -852,37 +816,4 @@ fn is_initial_status_fatal(err: &MqttSessionError) -> bool {
 
 fn next_sequence_id(counter: &AtomicU64) -> u64 {
     counter.fetch_add(1, Ordering::Relaxed).saturating_add(1)
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mqtt_worker_thread_runs_at_qos_class_utility_without_mutating_caller()
-    -> Result<(), PrintError> {
-        let caller_before = current_thread_qos_class().map_err(|rc| {
-            PrintError::ProtocolError(format!("pthread_get_qos_class_np failed: {rc}"))
-        })?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = spawn_mqtt_worker_thread(move || {
-            let _ = tx.send(current_thread_qos_class());
-        })?;
-        handle
-            .join()
-            .map_err(|_| PrintError::ProtocolError("MQTT worker thread panicked".to_owned()))?;
-        let worker_qos = rx
-            .recv()
-            .map_err(|err| PrintError::ProtocolError(format!("missing worker QoS: {err}")))?
-            .map_err(|rc| {
-                PrintError::ProtocolError(format!("worker pthread_get_qos_class_np failed: {rc}"))
-            })?;
-        let caller_after = current_thread_qos_class().map_err(|rc| {
-            PrintError::ProtocolError(format!("pthread_get_qos_class_np failed: {rc}"))
-        })?;
-
-        assert_eq!(worker_qos, QOS_CLASS_UTILITY);
-        assert_eq!(caller_before, caller_after);
-        Ok(())
-    }
 }
