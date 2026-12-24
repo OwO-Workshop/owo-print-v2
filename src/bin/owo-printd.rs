@@ -108,8 +108,15 @@ fn default_credential_store() -> Arc<dyn CredentialStore> {
     }
 }
 
-fn resolve_effective_socket(cli_socket: Option<&Path>) -> PathBuf {
-    expand_owo_home(&resolve_socket_path(cli_socket))
+fn resolve_effective_socket(cli_socket: Option<&Path>) -> Result<PathBuf, String> {
+    match cli_socket {
+        Some(p) => {
+            let expanded = expand_owo_home(p);
+            resolve_socket_path(Some(&expanded))
+        }
+        None => resolve_socket_path(None),
+    }
+    .map_err(|err| format!("cannot resolve owod socket path: {err}"))
 }
 
 fn resolve_effective_config(cli_config: Option<&Path>) -> Result<PathBuf, String> {
@@ -976,8 +983,9 @@ fn run_onboard_cli(raw_args: Vec<String>) -> ExitCode {
         match probe_res {
             Ok(fp) => profile.tls_cert_sha256 = Some(fp),
             Err(err) => {
-                if matches!(err, PrintError::LocalNetworkDenied(_)) {
-                    let sock = resolve_effective_socket(None);
+                if matches!(err, PrintError::LocalNetworkDenied(_))
+                    && let Ok(sock) = resolve_effective_socket(None)
+                {
                     let _ = rt.block_on(report_local_network_permission_best_effort(
                         &sock,
                         LocalNetworkStatus::Denied,
@@ -1201,7 +1209,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let socket_path = resolve_effective_socket(cli_socket.as_deref());
+    let socket_path = match resolve_effective_socket(cli_socket.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("owo-printd: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     let config_path = match resolve_effective_config(cli_config.as_deref()) {
         Ok(p) => p,
         Err(msg) => {

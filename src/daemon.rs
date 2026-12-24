@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Outbound-only `AF_UNIX` `owod` v2 control-plane daemon session (`u32 BE` length-prefixed JSON):
-//! `hello` -> `service.register` -> `state.publish` -> reactive `state.publish` + `service.call`
-//! loop, with exponential-backoff reconnection and graceful `SIGTERM`/`SIGINT` shutdown.
+//! verified `owo-ctl` transport connect (`0700`/`0600` modes, symlink refusal, `SO_NOSIGPIPE`,
+//! `getpeereid`/`LOCAL_PEERTOKEN`/Team-ID peer-auth, cold-`launchd` post-`hello` re-verification,
+//! terminal `SecurityHalted`) -> `hello` -> `service.register` -> `state.publish` -> reactive
+//! `tokio::select!` loop with `owo_ctl::codec` framing, `StreamOpenNotify`, and `SCM_RIGHTS` SHM
+//! camera handoffs.
 
 use std::collections::HashMap;
 use std::io;
-use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use owo_ctl::error::CtlError;
+use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
+use owo_ctl::stream::{StreamFdKind, StreamTransport};
+use owo_ctl::{StreamOpenNotify, is_launchd_socket_activation_peer, is_security_error};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
@@ -27,40 +32,34 @@ use crate::core::error::PrintError;
 use crate::service::{
     PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, print_ability_manifest,
 };
-use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm, validate_shm_fd};
+use crate::shm_camera::{ShmCameraWriter, pump_camera_stream_to_shm};
 
 /// `owo-ctl` v2 protocol identifier.
-pub const OWO_CTL_PROTOCOL: &str = "owo-ctl";
+pub const OWO_CTL_PROTOCOL: &str = owo_ctl::PROTOCOL_NAME;
 
 /// `owo-ctl` v2 wire protocol version.
-pub const OWO_CTL_VERSION: &str = "2.0.0";
+pub const OWO_CTL_VERSION: &str = owo_ctl::PROTOCOL_VERSION_STR;
 
 /// Maximum control-plane frame payload size (`256 KiB`).
-pub const MAX_FRAME_BYTES: usize = 262_144;
+pub const MAX_FRAME_BYTES: usize = owo_ctl::MAX_FRAME_BYTES;
+
+/// Maximum JSON nesting depth enforced before invoking `serde_json` (`64`).
+pub const MAX_JSON_DEPTH: usize = owo_ctl::MAX_JSON_DEPTH;
 
 /// Environment variable overriding the `owod` Unix socket path.
 pub const ENV_OWO_CTL_SOCK: &str = "OWO_CTL_SOCK";
 
 const OWO_CTL_CAPABILITIES: [&str; 3] = ["commands", "events.emit", "state.publish"];
 const MAX_ERROR_MESSAGE_BYTES: usize = 1_024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_FD_RECV_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_RECV_CMSG_FDS: usize = 8;
 
 /// Maximum concurrent `stream.open` SHM camera feeds served per `owod` session.
 pub const MAX_CAMERA_SHM_STREAMS: usize = 16;
 
 /// Canonical `stream.open` purpose identifier for live printer camera SHM streams.
 pub const PRINT_CAMERA_STREAM_PURPOSE: &str = "print_camera";
-
-/// Expected POSIX file descriptor kind verified via `fstat(2)` on `SCM_RIGHTS` receipt,
-/// matching `owo-ctl/src/stream.rs` (`StreamFdKind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum StreamFdKind {
-    Socket,
-    Shm,
-    Blob,
-}
 
 /// Async provider resolving an on-demand `CameraFrameStream` for inbound `owod` `stream.open`
 /// (`purpose: "print_camera"`) handoffs.
@@ -98,8 +97,37 @@ pub enum DaemonError {
     Io(#[from] io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("owo-ctl error: {0}")]
+    Ctl(CtlError),
+    #[error("security halted (will not retry): {0}")]
+    SecurityHalted(CtlError),
     #[error("protocol error: {0}")]
     Protocol(String),
+}
+
+impl DaemonError {
+    /// Classifies a [`CtlError`] into terminal [`Self::SecurityHalted`] on any host-security
+    /// violation (`is_security_error`) or retryable/framing [`Self::Ctl`] otherwise.
+    #[must_use]
+    pub fn from_ctl(err: CtlError) -> Self {
+        if is_security_error(&err) {
+            Self::SecurityHalted(err)
+        } else {
+            Self::Ctl(err)
+        }
+    }
+
+    /// Returns `true` when this error is a terminal host-security violation (`SecurityHalted`).
+    #[must_use]
+    pub const fn is_security_halted(&self) -> bool {
+        matches!(self, Self::SecurityHalted(_))
+    }
+}
+
+impl From<CtlError> for DaemonError {
+    fn from(err: CtlError) -> Self {
+        Self::from_ctl(err)
+    }
 }
 
 /// Exponential-backoff configuration for `owod` socket reconnection.
@@ -128,20 +156,23 @@ fn next_backoff(current: Duration, max_backoff: Duration) -> Duration {
     floor.saturating_mul(2).min(cap)
 }
 
-/// Resolves the `owod.sock` path: `--socket` flag -> `$OWO_CTL_SOCK` -> `${OWO_HOME}/global/run/owod.sock` -> `~/.owo/global/run/owod.sock`.
-#[must_use]
-pub fn resolve_socket_path(cli_socket: Option<&Path>) -> PathBuf {
+/// Resolves the `owod.sock` path via `owo_ctl::transport`:
+/// `--socket` (validated) -> `$OWO_CTL_SOCK` -> `$OWO_RUNTIME_DIR/owod.sock` ->
+/// `${OWO_HOME}/global/run/owod.sock` -> `~/.owo/global/run/owod.sock` -> Darwin user temp dir.
+/// Fails closed instead of falling back to world-writable `/tmp`.
+pub fn resolve_socket_path(cli_socket: Option<&Path>) -> Result<PathBuf, DaemonError> {
     if let Some(p) = cli_socket {
-        return p.to_path_buf();
+        owo_ctl::transport::validate_socket_path(p)?;
+        return Ok(p.to_path_buf());
     }
-    if let Some(env_sock) = std::env::var_os(ENV_OWO_CTL_SOCK).filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_sock);
-    }
-    if let Some(owo_home) = std::env::var_os("OWO_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(owo_home).join("global/run/owod.sock");
-    }
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    home.join(".owo/global/run/owod.sock")
+    Ok(owo_ctl::transport::resolve_socket_path()?)
+}
+
+/// Resolves the build-appropriate [`PeerAuthPolicy`] via `owo_ctl::resolve_current_build_peer_auth`:
+/// same-UID + `LOCAL_PEERTOKEN` in debug/test builds, plus `Security.framework` Team-ID
+/// verification in release builds (or when `OWO_ENFORCE_CODE_SIGNING=1`).
+pub fn default_peer_auth_policy() -> Result<PeerAuthPolicy, DaemonError> {
+    Ok(owo_ctl::resolve_current_build_peer_auth()?.peer_policy)
 }
 
 fn build_hello_params(pid: u32, version: &str, instance_id: &str) -> Value {
@@ -207,44 +238,42 @@ fn truncate_error_message(msg: &str) -> &str {
     if end == 0 { "error" } else { &msg[..end] }
 }
 
-/// Writes a single `u32 BE` length-prefixed JSON frame.
+fn decode_json_frame_payload(buf: &[u8]) -> Result<Value, DaemonError> {
+    if buf.is_empty() {
+        return Err(CtlError::InvalidFrame("zero-length payload is forbidden".into()).into());
+    }
+    if matches!(buf.last(), Some(b'\n' | b'\r')) {
+        return Err(
+            CtlError::InvalidFrame("trailing CR/LF is forbidden on wire frames".into()).into(),
+        );
+    }
+    let text = std::str::from_utf8(buf)
+        .map_err(|err| CtlError::InvalidUtf8(format!("invalid UTF-8 payload: {err}")))?;
+    owo_ctl::codec::check_json_depth(buf, MAX_JSON_DEPTH)?;
+    Ok(serde_json::from_str(text)?)
+}
+
+/// Writes a single `u32 BE` length-prefixed JSON frame validated via `owo_ctl::codec`.
 pub async fn write_json_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,
 ) -> Result<(), DaemonError> {
     let bytes = serde_json::to_vec(value)?;
-    if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
-        return Err(DaemonError::Protocol(format!(
-            "outbound frame size {} outside 1..={MAX_FRAME_BYTES}",
-            bytes.len()
-        )));
-    }
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| DaemonError::Protocol("frame length overflows u32".to_owned()))?;
+    let len = u32::try_from(bytes.len()).map_err(|_| CtlError::FrameTooLarge {
+        len: bytes.len(),
+        max: MAX_FRAME_BYTES,
+    })?;
+    let _ = owo_ctl::codec::validate_frame_len(len, MAX_FRAME_BYTES)?;
     writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
 }
 
-/// Reads a single `u32 BE` length-prefixed JSON frame, returning `Ok(None)` on clean EOF.
+/// Reads a single `u32 BE` length-prefixed JSON frame with `owo_ctl::codec` header (`0xC000_0000`
+/// & cap) and `MAX_JSON_DEPTH = 64` validation, returning `Ok(None)` on clean EOF.
 pub async fn read_json_frame(stream: &mut UnixStream) -> Result<Option<Value>, DaemonError> {
-    let mut header = [0u8; 4];
-    match stream.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(DaemonError::Io(err)),
-    }
-    let len = u32::from_be_bytes(header) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
-        return Err(DaemonError::Protocol(format!(
-            "inbound frame size {len} outside 1..={MAX_FRAME_BYTES}"
-        )));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
-    let val: Value = serde_json::from_slice(&buf)?;
-    Ok(Some(val))
+    FrameReader::new().next_frame(stream).await
 }
 
 /// Cancel-safe exact-boundary `u32 BE` JSON frame reader for `tokio::select!`.
@@ -290,19 +319,13 @@ impl FrameReader {
                     continue;
                 }
                 let word = u32::from_be_bytes(self.header);
-                if (word & 0xC000_0000) != 0 {
-                    self.header_pos = 0;
-                    return Err(DaemonError::Protocol(format!(
-                        "unsupported non-JSON or reserved frame header word {word:#010x}"
-                    )));
-                }
-                let len = word as usize;
-                if len == 0 || len > MAX_FRAME_BYTES {
-                    self.header_pos = 0;
-                    return Err(DaemonError::Protocol(format!(
-                        "inbound frame size {len} outside 1..={MAX_FRAME_BYTES}"
-                    )));
-                }
+                let len = match owo_ctl::codec::validate_frame_len(word, MAX_FRAME_BYTES) {
+                    Ok(len) => len,
+                    Err(err) => {
+                        self.header_pos = 0;
+                        return Err(err.into());
+                    }
+                };
                 self.body.resize(len, 0);
                 self.body_pos = 0;
             }
@@ -316,7 +339,7 @@ impl FrameReader {
             }
             self.body_pos += n;
             if self.body_pos == self.body.len() {
-                let val: Value = serde_json::from_slice(&self.body)?;
+                let val = decode_json_frame_payload(&self.body)?;
                 self.header_pos = 0;
                 self.body_pos = 0;
                 self.body.clear();
@@ -326,213 +349,8 @@ impl FrameReader {
     }
 }
 
-fn set_fd_cloexec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: `F_GETFD` takes no variadic argument.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if (flags & libc::FD_CLOEXEC) != 0 {
-        return Ok(());
-    }
-    // SAFETY: `F_SETFD` takes a single `c_int` flag mask.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn verify_received_fd_kind(fd: RawFd, expected: StreamFdKind) -> io::Result<()> {
-    if expected == StreamFdKind::Shm {
-        return validate_shm_fd(fd)
-            .map(|_| ())
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()));
-    }
-    // SAFETY: `libc::stat` is plain C POD valid when zeroed.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `st` is valid writable memory for `fstat`.
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let file_type = st.st_mode & libc::S_IFMT;
-    match expected {
-        StreamFdKind::Socket => {
-            if file_type != libc::S_IFSOCK {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "expected S_IFSOCK for Socket stream FD, got mode {:#o}",
-                        st.st_mode
-                    ),
-                ));
-            }
-        }
-        StreamFdKind::Blob => {
-            if file_type != libc::S_IFREG {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "expected S_IFREG for Blob stream FD, got mode {:#o}",
-                        st.st_mode
-                    ),
-                ));
-            }
-            // SAFETY: `F_GETFL` takes no variadic argument.
-            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if fl < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if (fl & libc::O_ACCMODE) != libc::O_RDONLY {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "blob stream FD must be opened O_RDONLY",
-                ));
-            }
-        }
-        StreamFdKind::Shm => {}
-    }
-    Ok(())
-}
-
-fn try_recv_stream_fd(
-    sock_fd: RawFd,
-    buf: &mut [u8],
-    expected_kind: StreamFdKind,
-) -> io::Result<(usize, OwnedFd)> {
-    if buf.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SCM_RIGHTS recvmsg requires a non-empty payload buffer",
-        ));
-    }
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
-        iov_len: buf.len(),
-    };
-    let fd_array_bytes = (MAX_RECV_CMSG_FDS * size_of::<RawFd>()) as libc::c_uint;
-    // SAFETY: `CMSG_SPACE` is a pure size calculation.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_array_bytes) } as usize;
-    // Pre-fill with `0xFF` (`-1`) so unwritten slots can never look like FD 0.
-    let mut cmsg_buf = vec![u64::MAX; cmsg_space.div_ceil(size_of::<u64>())];
-
-    // SAFETY: `msghdr` is a plain C POD struct valid when zeroed.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-
-    let received_bytes = loop {
-        msg.msg_controllen = cmsg_space as _;
-        msg.msg_flags = 0;
-        // SAFETY: `msg`, `iov`, `buf`, and `cmsg_buf` remain live across `recvmsg`.
-        let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, 0) };
-        if rc >= 0 {
-            break rc as usize;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    };
-
-    // Immediately adopt every kernel-installed FD into `OwnedFd` and set `FD_CLOEXEC`
-    // so zero descriptors leak on any error return.
-    let mut received_fds: Vec<OwnedFd> = Vec::new();
-    let mut cloexec_err: Option<io::Error> = None;
-    let ctrl_start = cmsg_buf.as_ptr() as usize;
-    let ctrl_len = (msg.msg_controllen as usize).min(cmsg_space);
-    let ctrl_end = ctrl_start.saturating_add(ctrl_len);
-    // SAFETY: `CMSG_LEN(0)` computes the fixed header overhead of `cmsghdr`.
-    let cmsg_hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
-    // SAFETY: `msg` was populated by a successful `recvmsg` call with `cmsg_buf` live.
-    let mut cmsg = if ctrl_len >= size_of::<libc::cmsghdr>() {
-        NonNull::new(unsafe { libc::CMSG_FIRSTHDR(&msg) })
-    } else {
-        None
-    };
-
-    while let Some(cmsg_nn) = cmsg {
-        let cmsg_ptr = cmsg_nn.as_ptr();
-        let cmsg_addr = cmsg_ptr as usize;
-        if cmsg_addr < ctrl_start
-            || cmsg_addr.saturating_add(size_of::<libc::cmsghdr>()) > ctrl_end
-        {
-            break;
-        }
-        // SAFETY: `cmsg_nn` is bounds-checked inside `[ctrl_start, ctrl_end)`.
-        let hdr = unsafe { ptr::read_unaligned(cmsg_ptr) };
-        let (level, ty, raw_len) = (hdr.cmsg_level, hdr.cmsg_type, hdr.cmsg_len as usize);
-        if raw_len < size_of::<libc::cmsghdr>() {
-            break;
-        }
-        let bounded_len = raw_len.min(ctrl_end.saturating_sub(cmsg_addr));
-        if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && bounded_len > cmsg_hdr_len {
-            // SAFETY: `CMSG_DATA` returns a pointer inside `cmsg_buf`.
-            let data_ptr = unsafe { libc::CMSG_DATA(cmsg_ptr) };
-            let data_addr = data_ptr as usize;
-            let max_data_bytes = ctrl_end.saturating_sub(data_addr);
-            let data_bytes = bounded_len.saturating_sub(cmsg_hdr_len).min(max_data_bytes);
-            let count = data_bytes / size_of::<RawFd>();
-            for idx in 0..count {
-                // SAFETY: `idx * size_of::<RawFd>()` stays within `[data_addr, ctrl_end)`.
-                let raw = unsafe {
-                    ptr::read_unaligned(data_ptr.add(idx * size_of::<RawFd>()).cast::<RawFd>())
-                };
-                if raw >= 0 {
-                    // SAFETY: `raw` is a fresh FD installed by the kernel via `recvmsg`.
-                    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-                    if cloexec_err.is_none()
-                        && let Err(err) = set_fd_cloexec(owned.as_raw_fd())
-                    {
-                        cloexec_err = Some(err);
-                    }
-                    received_fds.push(owned);
-                }
-            }
-        }
-        // SAFETY: Advances to the next control header within `cmsg_buf` or returns null.
-        let next = NonNull::new(unsafe { libc::CMSG_NXTHDR(&msg, cmsg_ptr) });
-        if let Some(next_nn) = next
-            && (next_nn.as_ptr() as usize) <= cmsg_addr
-        {
-            break;
-        }
-        cmsg = next;
-    }
-
-    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SCM_RIGHTS control message truncated (MSG_CTRUNC)",
-        ));
-    }
-    if received_bytes == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected EOF while receiving SCM_RIGHTS FD",
-        ));
-    }
-    if let Some(err) = cloexec_err {
-        return Err(err);
-    }
-    if received_fds.len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("expected 1 FD via SCM_RIGHTS, received {} (> 1)", received_fds.len()),
-        ));
-    }
-    let Some(fd) = received_fds.pop() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected 1 FD via SCM_RIGHTS, received 0",
-        ));
-    };
-
-    verify_received_fd_kind(fd.as_raw_fd(), expected_kind)?;
-    Ok((received_bytes, fd))
-}
-
+/// Async wrapper around `owo_ctl::stream::recv_stream_fd` bridging non-blocking `EAGAIN`
+/// (`CtlError::Timeout`) back to `io::ErrorKind::WouldBlock` so Tokio clears readiness.
 async fn recv_stream_fd_async(
     stream: &UnixStream,
     buf: &mut [u8],
@@ -540,52 +358,94 @@ async fn recv_stream_fd_async(
 ) -> Result<(usize, OwnedFd), DaemonError> {
     loop {
         stream.readable().await?;
-        match stream.try_io(Interest::READABLE, || {
-            try_recv_stream_fd(stream.as_raw_fd(), buf, expected_kind)
-        }) {
-            Ok(res) => return Ok(res),
+        let mut ctl_err: Option<CtlError> = None;
+        let res = stream.try_io(Interest::READABLE, || {
+            match owo_ctl::stream::recv_stream_fd(stream.as_raw_fd(), buf, expected_kind) {
+                Ok(pair) => Ok(pair),
+                Err(CtlError::Timeout(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Err(err) => {
+                    ctl_err = Some(err);
+                    Err(io::Error::other("owo-ctl recv_stream_fd failed"))
+                }
+            }
+        });
+        match res {
+            Ok(pair) => return Ok(pair),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => return Err(DaemonError::Io(err)),
+            Err(err) => {
+                if let Some(ctl) = ctl_err {
+                    return Err(ctl.into());
+                }
+                return Err(DaemonError::Io(err));
+            }
         }
     }
 }
 
-fn resolve_stream_fd_kind(params: &Map<String, Value>) -> Option<StreamFdKind> {
-    if let Some(fd_kind) = params.get("fd_kind").and_then(Value::as_str) {
-        return match fd_kind {
-            "shm" => Some(StreamFdKind::Shm),
-            "socket" => Some(StreamFdKind::Socket),
-            "blob" => Some(StreamFdKind::Blob),
-            _ => None,
-        };
+/// Async wrapper around `owo_ctl::stream::drain_stream_fd` bridging `WouldBlock` for Tokio.
+async fn drain_stream_fd_async(
+    stream: &UnixStream,
+    expected_kind: StreamFdKind,
+) -> Result<u32, DaemonError> {
+    loop {
+        stream.readable().await?;
+        let mut ctl_err: Option<CtlError> = None;
+        let res = stream.try_io(Interest::READABLE, || {
+            match owo_ctl::stream::drain_stream_fd(stream.as_raw_fd(), expected_kind) {
+                Ok(stream_id) => Ok(stream_id),
+                Err(CtlError::Timeout(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Err(err) => {
+                    ctl_err = Some(err);
+                    Err(io::Error::other("owo-ctl drain_stream_fd failed"))
+                }
+            }
+        });
+        match res {
+            Ok(stream_id) => return Ok(stream_id),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) => {
+                if let Some(ctl) = ctl_err {
+                    return Err(ctl.into());
+                }
+                return Err(DaemonError::Io(err));
+            }
+        }
     }
-    match params.get("transport").and_then(Value::as_str) {
-        Some("shm") => Some(StreamFdKind::Shm),
-        Some("fd") => Some(StreamFdKind::Socket),
+}
+
+fn decode_stream_open_notify(params: Map<String, Value>) -> Result<StreamOpenNotify, DaemonError> {
+    let notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))
+        .map_err(|err| CtlError::InvalidParams(format!("malformed stream.open notify: {err}")))?;
+    notify.validate()?;
+    Ok(notify)
+}
+
+fn resolve_stream_fd_kind(notify: &StreamOpenNotify) -> Option<StreamFdKind> {
+    if let Some(fd_kind) = notify.fd_kind {
+        return Some(fd_kind);
+    }
+    match notify.transport {
+        Some(StreamTransport::Shm) => Some(StreamFdKind::Shm),
+        Some(StreamTransport::Fd) => Some(StreamFdKind::Socket),
         _ => None,
     }
 }
 
-/// Matches `"print_camera"` or `"print_camera:<printer_id>"` and resolves an optional `printer_id`.
-fn parse_print_camera_purpose(params: &Map<String, Value>) -> Option<Option<String>> {
-    let purpose = params.get("purpose").and_then(Value::as_str)?.trim();
-    if purpose == PRINT_CAMERA_STREAM_PURPOSE {
-        let explicit = params
-            .get("printer_id")
-            .or_else(|| params.get("device_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        return Some(explicit);
+/// Matches `"print_camera"` and extracts an optional target printer ID from validated
+/// `StreamOpenNotify.extra` (`printer_id` or `device_id`).
+fn parse_print_camera_target(notify: &StreamOpenNotify) -> Option<Option<String>> {
+    if notify.purpose.trim() != PRINT_CAMERA_STREAM_PURPOSE {
+        return None;
     }
-    if let Some(suffix) = purpose.strip_prefix("print_camera:") {
-        let trimmed = suffix.trim();
-        if !trimmed.is_empty() {
-            return Some(Some(trimmed.to_owned()));
-        }
-    }
-    None
+    let explicit = notify
+        .extra
+        .get("printer_id")
+        .or_else(|| notify.extra.get("device_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(explicit)
 }
 
 struct ActiveCameraStream {
@@ -643,31 +503,67 @@ impl Drop for ActiveCameraStreams {
 
 async fn handle_inbound_stream_open(
     stream: &UnixStream,
-    params: &Map<String, Value>,
+    params: Map<String, Value>,
     camera_provider: Option<&Arc<dyn CameraStreamProvider>>,
     active_streams: &mut ActiveCameraStreams,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), DaemonError> {
-    let Some(stream_id) = params
-        .get("stream_id")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-    else {
-        return Ok(());
-    };
-    let Some(expected_kind) = resolve_stream_fd_kind(params) else {
+    let notify = decode_stream_open_notify(params)?;
+    let stream_id = notify.stream_id;
+    let Some(expected_kind) = resolve_stream_fd_kind(&notify) else {
         return Ok(());
     };
 
-    // Always drain the 4-byte BE `stream_id` tag + 1 FD via `SCM_RIGHTS` so non-SHM or
-    // unrecognized stream handoffs never desync subsequent JSON frame boundaries.
+    // Determine whether this stream can be served; if not, drain its trailing `SCM_RIGHTS` FD
+    // via `owo_ctl::stream::drain_stream_fd` so subsequent JSON frame boundaries stay intact.
+    let target = if expected_kind == StreamFdKind::Shm {
+        match (
+            parse_print_camera_target(&notify),
+            camera_provider.map(Arc::clone),
+        ) {
+            (Some(printer_id), Some(provider)) => {
+                if active_streams.can_accept(stream_id) {
+                    Some((printer_id, provider))
+                } else {
+                    eprintln!(
+                        "owo-printd: rejecting stream.open stream_id={stream_id} (max {MAX_CAMERA_SHM_STREAMS} concurrent SHM camera streams reached)"
+                    );
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some((printer_id, provider)) = target else {
+        let drain_res = tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => return Ok(()),
+            res = tokio::time::timeout(
+                STREAM_FD_RECV_TIMEOUT,
+                drain_stream_fd_async(stream, expected_kind),
+            ) => res,
+        };
+        match drain_res {
+            Ok(Ok(_tag_stream_id)) => return Ok(()),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(DaemonError::Protocol(format!(
+                    "timed out draining SCM_RIGHTS FD on stream.open stream_id={stream_id}"
+                )));
+            }
+        }
+    };
+
     let mut tag = [0u8; 4];
     let recv_res = tokio::select! {
         biased;
         () = wait_shutdown(shutdown) => return Ok(()),
         res = tokio::time::timeout(
             STREAM_FD_RECV_TIMEOUT,
-            recv_stream_fd_async(stream, &mut tag, expected_kind),
+            recv_stream_fd_async(stream, &mut tag, StreamFdKind::Shm),
         ) => res,
     };
     let (n, fd) = match recv_res {
@@ -687,25 +583,6 @@ async fn handle_inbound_stream_open(
         )));
     }
     if u32::from_be_bytes(tag) != stream_id {
-        drop(fd);
-        return Ok(());
-    }
-    if expected_kind != StreamFdKind::Shm {
-        drop(fd);
-        return Ok(());
-    }
-    let Some(printer_id) = parse_print_camera_purpose(params) else {
-        drop(fd);
-        return Ok(());
-    };
-    let Some(provider) = camera_provider.map(Arc::clone) else {
-        drop(fd);
-        return Ok(());
-    };
-    if !active_streams.can_accept(stream_id) {
-        eprintln!(
-            "owo-printd: rejecting stream.open stream_id={stream_id} (max {MAX_CAMERA_SHM_STREAMS} concurrent SHM camera streams reached)"
-        );
         drop(fd);
         return Ok(());
     }
@@ -778,32 +655,38 @@ async fn send_request_expect_ok(
                 // Drain trailing SCM_RIGHTS FD if a `stream.open` arrives before the main loop
                 // so frame boundaries stay synchronized.
                 if resp.get("method").and_then(Value::as_str) == Some("stream.open")
-                    && let Some(params) = resp.get("params").and_then(Value::as_object)
-                    && let Some(expected_kind) = resolve_stream_fd_kind(params)
+                    && let Some(params) = resp.get("params").and_then(Value::as_object).cloned()
                 {
-                    let mut tag = [0u8; 4];
-                    let (n, fd) = tokio::time::timeout(
-                        STREAM_FD_RECV_TIMEOUT,
-                        recv_stream_fd_async(stream, &mut tag, expected_kind),
-                    )
-                    .await
-                    .map_err(|_| {
-                        DaemonError::Protocol(
-                            "timed out draining stream.open SCM_RIGHTS FD during handshake"
-                                .to_owned(),
+                    let notify = decode_stream_open_notify(params)?;
+                    if let Some(expected_kind) = resolve_stream_fd_kind(&notify) {
+                        let _ = tokio::time::timeout(
+                            STREAM_FD_RECV_TIMEOUT,
+                            drain_stream_fd_async(stream, expected_kind),
                         )
-                    })??;
-                    drop(fd);
-                    if n != 4 {
-                        return Err(DaemonError::Protocol(format!(
-                            "expected 4-byte stream_id tag while draining stream.open, got {n}"
-                        )));
+                        .await
+                        .map_err(|_| {
+                            DaemonError::Protocol(
+                                "timed out draining stream.open SCM_RIGHTS FD during handshake"
+                                    .to_owned(),
+                            )
+                        })??;
                     }
                 }
             }
             Some("res") if resp.get("id").and_then(Value::as_u64) == Some(id) => {
                 let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 if !ok {
+                    if resp
+                        .get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        == Some("UNAUTHORIZED")
+                    {
+                        return Err(CtlError::PeerAuth(format!(
+                            "'{method}' rejected with UNAUTHORIZED: {resp}"
+                        ))
+                        .into());
+                    }
                     return Err(DaemonError::Protocol(format!(
                         "'{method}' rejected by owod: {resp}"
                     )));
@@ -828,6 +711,32 @@ async fn wait_telemetry_change(
     }
 }
 
+/// Re-verifies peer credentials after `hello` completes when the initial connect landed on a cold
+/// macOS `launchd` socket-activation stub (`uid == 0, pid == 1`).
+fn reverify_post_hello_peer(
+    initial_peer: &VerifiedPeer,
+    policy: &PeerAuthPolicy,
+    reverify: impl FnOnce(&PeerAuthPolicy) -> Result<VerifiedPeer, CtlError>,
+) -> Result<VerifiedPeer, DaemonError> {
+    if !is_launchd_socket_activation_peer(initial_peer.euid, initial_peer.pid) {
+        return Ok(initial_peer.clone());
+    }
+    let refreshed = reverify(policy)?;
+    if is_launchd_socket_activation_peer(refreshed.euid, refreshed.pid) {
+        return Err(CtlError::PeerAuth(
+            "cold launchd peer did not transition to user-UID daemon after hello handshake".into(),
+        )
+        .into());
+    }
+    if policy.verify_code_signing && refreshed.code_signing.is_none() {
+        return Err(CtlError::PeerAuth(
+            "post-handshake re-verification omitted required code-signing identity".into(),
+        )
+        .into());
+    }
+    Ok(refreshed)
+}
+
 enum SessionOutcome {
     Shutdown,
     Disconnected,
@@ -837,6 +746,7 @@ async fn perform_handshake(
     frame_reader: &mut FrameReader,
     stream: &mut UnixStream,
     service: &Arc<PrintService>,
+    peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
 ) -> Result<(Option<watch::Receiver<Option<PrinterTelemetry>>>, Map<String, Value>), DaemonError> {
     let pid = std::process::id();
     let version = env!("CARGO_PKG_VERSION");
@@ -851,6 +761,15 @@ async fn perform_handshake(
         build_hello_params(pid, version, &instance_id),
     )
     .await?;
+
+    // Cold macOS launchd activation (uid == 0, pid == 1) must be re-verified against the real
+    // user-UID `owod` peer via `LOCAL_PEERTOKEN` + `Security.framework` before registering.
+    if let Some((initial_peer, policy)) = peer_ctx {
+        let raw_fd = stream.as_raw_fd();
+        let _verified = reverify_post_hello_peer(initial_peer, policy, |p| {
+            owo_ctl::verify_client_peer_with_policy(raw_fd, p)
+        })?;
+    }
 
     send_request_expect_ok(
         frame_reader,
@@ -876,6 +795,7 @@ async fn run_daemon_session_inner(
     mut stream: UnixStream,
     service: &Arc<PrintService>,
     camera_provider: Option<&Arc<dyn CameraStreamProvider>>,
+    peer_ctx: Option<(&VerifiedPeer, &PeerAuthPolicy)>,
     shutdown: &mut watch::Receiver<bool>,
     handshaken: &mut bool,
 ) -> Result<SessionOutcome, DaemonError> {
@@ -894,7 +814,7 @@ async fn run_daemon_session_inner(
         }
         res = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            perform_handshake(&mut frame_reader, &mut stream, service),
+            perform_handshake(&mut frame_reader, &mut stream, service, peer_ctx),
         ) => {
             res.map_err(|_| DaemonError::Protocol("owod handshake timed out".to_owned()))??
         }
@@ -954,7 +874,7 @@ async fn run_daemon_session_inner(
                             "stream.open" => {
                                 handle_inbound_stream_open(
                                     &stream,
-                                    &params,
+                                    params,
                                     camera_provider,
                                     &mut active_streams,
                                     shutdown,
@@ -1079,6 +999,7 @@ pub async fn run_daemon_session_with_camera(
         stream,
         &service,
         camera_provider.as_ref(),
+        None,
         &mut shutdown_rx,
         &mut handshaken,
     )
@@ -1097,7 +1018,35 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
     }
 }
 
-/// Connects outbound-only to `socket_path` with exponential-backoff reconnection until `shutdown` fires.
+async fn connect_verified_async(
+    socket_path: &Path,
+    policy: &PeerAuthPolicy,
+) -> Result<(UnixStream, VerifiedPeer), DaemonError> {
+    let path = socket_path.to_path_buf();
+    let policy = policy.clone();
+    let (std_stream, peer) = tokio::task::spawn_blocking(move || {
+        let (stream, peer) =
+            owo_ctl::transport::connect_verified_with_policy(&path, CONNECT_TIMEOUT, &policy)?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|err| CtlError::io("clear read timeout", err))?;
+        stream
+            .set_write_timeout(None)
+            .map_err(|err| CtlError::io("clear write timeout", err))?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|err| CtlError::io("set_nonblocking", err))?;
+        Ok::<_, CtlError>((stream, peer))
+    })
+    .await
+    .map_err(|err| DaemonError::Protocol(format!("connect task join error: {err}")))??;
+
+    let stream = UnixStream::from_std(std_stream)?;
+    Ok((stream, peer))
+}
+
+/// Connects outbound-only to `socket_path` with verified `owo-ctl` transport + peer auth and
+/// exponential-backoff reconnection until `shutdown` fires or a security violation halts it.
 pub async fn connect_and_run_with_shutdown(
     socket_path: &Path,
     service: Arc<PrintService>,
@@ -1107,13 +1056,35 @@ pub async fn connect_and_run_with_shutdown(
     connect_and_run_with_shutdown_and_camera(socket_path, service, None, config, shutdown).await
 }
 
-/// Connects outbound-only to `socket_path` with exponential-backoff reconnection and an optional
-/// `CameraStreamProvider` for `owod` `stream.open` SHM camera streaming.
+/// Connects outbound-only to `socket_path` with verified `owo-ctl` transport + build peer auth,
+/// exponential-backoff reconnection, and an optional `CameraStreamProvider` for `stream.open` SHM.
 pub async fn connect_and_run_with_shutdown_and_camera(
     socket_path: &Path,
     service: Arc<PrintService>,
     camera_provider: Option<Arc<dyn CameraStreamProvider>>,
     config: ReconnectConfig,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), DaemonError> {
+    let policy = default_peer_auth_policy()?;
+    connect_and_run_with_shutdown_camera_and_policy(
+        socket_path,
+        service,
+        camera_provider,
+        config,
+        policy,
+        shutdown,
+    )
+    .await
+}
+
+/// Connects outbound-only to `socket_path` using an explicit [`PeerAuthPolicy`], halting
+/// immediately (`DaemonError::SecurityHalted`, zero retry) on any host-security violation.
+pub async fn connect_and_run_with_shutdown_camera_and_policy(
+    socket_path: &Path,
+    service: Arc<PrintService>,
+    camera_provider: Option<Arc<dyn CameraStreamProvider>>,
+    config: ReconnectConfig,
+    policy: PeerAuthPolicy,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), DaemonError> {
     let mut backoff = config.initial_backoff;
@@ -1123,11 +1094,18 @@ pub async fn connect_and_run_with_shutdown_and_camera(
             return Ok(());
         }
 
-        let stream = tokio::select! {
+        let (stream, peer) = tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => return Ok(()),
-            res = UnixStream::connect(socket_path) => match res {
-                Ok(stream) => stream,
+            res = connect_verified_async(socket_path, &policy) => match res {
+                Ok(pair) => pair,
+                Err(err) if err.is_security_halted() => {
+                    eprintln!(
+                        "owo-printd: security halt connecting to {}: {err}",
+                        socket_path.display()
+                    );
+                    return Err(err);
+                }
                 Err(err) => {
                     eprintln!(
                         "owo-printd: connect to {} failed ({err}); retrying in {}ms",
@@ -1148,12 +1126,20 @@ pub async fn connect_and_run_with_shutdown_and_camera(
             stream,
             &service,
             camera_provider.as_ref(),
+            Some((&peer, &policy)),
             &mut shutdown,
             &mut handshaken,
         )
         .await
         {
             Ok(SessionOutcome::Shutdown) => return Ok(()),
+            Err(err) if err.is_security_halted() => {
+                eprintln!(
+                    "owo-printd: security halt during owod session on {}: {err}",
+                    socket_path.display()
+                );
+                return Err(err);
+            }
             outcome => {
                 if handshaken {
                     backoff = config.initial_backoff;
@@ -1214,7 +1200,7 @@ impl Drop for ShutdownSignalGuard {
     }
 }
 
-// shortcut: uses raw libc::sigaction + self-pipe because Cargo.toml is locked outside #6;
+// shortcut: uses raw libc::sigaction + self-pipe because Cargo.toml keeps tokio's "signal" feature off;
 // upgrade to tokio::signal::unix when Cargo.toml enables tokio's "signal" feature.
 fn install_shutdown_signal_watcher() -> io::Result<(ShutdownSignalGuard, watch::Receiver<bool>)> {
     let (read_ref, write_ref) = match SHUTDOWN_PIPE.get() {
@@ -1300,6 +1286,8 @@ pub async fn connect_and_run_with_camera(
 mod tests {
     use super::*;
     use crate::models::ModelLibrary;
+    use owo_ctl::peer::{CallerOrigin, PeerCodeSigningIdentity};
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn hello_params_conform_to_owod_v2_contract() {
@@ -1355,12 +1343,100 @@ mod tests {
         assert!(truncated.is_char_boundary(truncated.len()));
     }
 
+    #[test]
+    fn resolve_socket_path_rejects_traversal_and_never_falls_back_to_tmp() {
+        assert!(resolve_socket_path(Some(Path::new("/var/run/../tmp/owod.sock"))).is_err());
+        assert!(resolve_socket_path(Some(Path::new(""))).is_err());
+        // With no env/home/darwin_tmp, owo-ctl transport resolver fails closed (no /tmp fallback).
+        let missing = owo_ctl::transport::resolve_socket_path_with_home(None, None, None, None, None);
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn cold_launchd_post_hello_reverification_fails_closed_until_user_daemon_verified()
+    -> Result<(), DaemonError> {
+        let launchd_peer = VerifiedPeer {
+            euid: 0,
+            egid: 0,
+            pid: 1,
+            pidversion: 1,
+            audit_token: [0, 0, 0, 0, 0, 1, 0, 1],
+            code_signing: None,
+            origin: CallerOrigin::LocalCli,
+        };
+        let signed_user_peer = VerifiedPeer {
+            euid: 501,
+            egid: 20,
+            pid: 4242,
+            pidversion: 1,
+            audit_token: [0, 501, 20, 0, 0, 4242, 0, 1],
+            code_signing: Some(PeerCodeSigningIdentity {
+                signing_identifier: Some("dev.owo.owod".into()),
+                team_identifier: Some("TEAM123456".into()),
+                is_adhoc: false,
+                is_valid: true,
+            }),
+            origin: CallerOrigin::LocalCli,
+        };
+        let strict_policy = PeerAuthPolicy {
+            verify_code_signing: true,
+            required_team_id: Some("TEAM123456".into()),
+            ..PeerAuthPolicy::default()
+        };
+
+        // 1. Still launchd after hello -> SecurityHalted.
+        let still_launchd =
+            reverify_post_hello_peer(&launchd_peer, &strict_policy, |_| Ok(launchd_peer.clone()));
+        assert!(matches!(still_launchd, Err(DaemonError::SecurityHalted(_))));
+
+        // 2. Missing code signing when required -> SecurityHalted.
+        let unsigned_peer = VerifiedPeer {
+            code_signing: None,
+            ..signed_user_peer.clone()
+        };
+        let missing_sig =
+            reverify_post_hello_peer(&launchd_peer, &strict_policy, |_| Ok(unsigned_peer));
+        assert!(matches!(missing_sig, Err(DaemonError::SecurityHalted(_))));
+
+        // 3. Reverify PeerAuth failure -> SecurityHalted.
+        let auth_err = reverify_post_hello_peer(&launchd_peer, &strict_policy, |_| {
+            Err(CtlError::PeerAuth("team mismatch".into()))
+        });
+        assert!(matches!(auth_err, Err(DaemonError::SecurityHalted(_))));
+
+        // 4. Transitioned to signed user-UID owod -> succeeds.
+        let ok = reverify_post_hello_peer(&launchd_peer, &strict_policy, |_| {
+            Ok(signed_user_peer.clone())
+        })?;
+        assert_eq!(ok.pid, 4242);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_open_notify_extracts_extra_device_id_and_printer_id() -> Result<(), DaemonError> {
+        let mut params = Map::new();
+        params.insert("stream_id".into(), json!(7));
+        params.insert("purpose".into(), json!("print_camera"));
+        params.insert("transport".into(), json!("shm"));
+        params.insert("fd_kind".into(), json!("shm"));
+        params.insert("device_id".into(), json!("h2c-studio"));
+
+        let notify = decode_stream_open_notify(params)?;
+        assert_eq!(resolve_stream_fd_kind(&notify), Some(StreamFdKind::Shm));
+        assert_eq!(
+            parse_print_camera_target(&notify),
+            Some(Some("h2c-studio".to_owned()))
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn connect_and_run_with_shutdown_exits_cleanly_during_backoff()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("owo-printd-backoff-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let missing_sock = dir.join("missing-owod.sock");
         let models = ModelLibrary::open(dir.join("models"))?;
         let svc = Arc::new(PrintService::new(models));

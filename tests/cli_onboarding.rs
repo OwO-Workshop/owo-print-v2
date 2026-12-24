@@ -386,8 +386,10 @@ async fn tier2_daemon_startup_expands_owo_home_seeds_h2c_presets_and_runs_with_z
     let owo_home = TempDirGuard::new("fresh")?;
     let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
+    fs::set_permissions(&run_dir, Permissions::from_mode(0o700))?;
     let sock_path = run_dir.join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
     let fake_slicer = create_fake_slicer_bin(owo_home.path())?;
 
     let bin = env!("CARGO_BIN_EXE_owo-printd");
@@ -473,8 +475,10 @@ async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_preserve
     let owo_home = TempDirGuard::new("cfg")?;
     let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
+    fs::set_permissions(&run_dir, Permissions::from_mode(0o700))?;
     let sock_path = run_dir.join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
     let fake_slicer = create_fake_slicer_bin(owo_home.path())?;
 
     // Place config in a shared 0755 dir to verify --config startup never chmods arbitrary parents.
