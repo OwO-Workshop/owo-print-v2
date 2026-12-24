@@ -41,8 +41,8 @@ pub const PRINT_SERVICE_ID: &str = "print";
 /// Canonical `owod` `StateTable` key for live printer status.
 pub const PRINT_STATUS_STATE_KEY: &str = "print.status";
 
-/// Maximum serialized JSON byte size for `print.status` (`4 KiB`, matching `owo-mux`).
-pub const PRINT_STATE_MAX_BYTES: usize = 4_096;
+/// Maximum serialized JSON byte size for `print.status` (`4 KiB`, matching `owo-ctl` / `owo-mux`).
+pub const PRINT_STATE_MAX_BYTES: usize = owo_ctl::MAX_STATE_PAYLOAD_BYTES;
 
 /// Canonical list of all 13 lean OwO Print v2 ability command names.
 pub const PRINT_TOOL_NAMES: [&str; 13] = [

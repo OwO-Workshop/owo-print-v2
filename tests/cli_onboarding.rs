@@ -196,8 +196,10 @@ fn tier2_doctor_cli_checks_socket_models_presets_slicer_custom_profiles_and_fail
     let owo_home = TempDirGuard::new("doctor")?;
     let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
+    fs::set_permissions(&run_dir, Permissions::from_mode(0o700))?;
     let sock_path = run_dir.join("owod.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
 
     let models_dir = owo_home.path().join("products/print/models");
     let profiles_dir = owo_home.path().join("products/print/profiles/h2c");
@@ -330,6 +332,23 @@ fn tier2_doctor_cli_checks_socket_models_presets_slicer_custom_profiles_and_fail
         .output()?;
     assert!(!missing_sock.status.success());
 
+    // 7. Insecure 0644 owod.sock must cause --doctor to fail closed (consistent with daemon).
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o644))?;
+    let bad_sock_mode = Command::new(bin)
+        .args([
+            "--socket",
+            "${OWO_HOME}/global/run/owod.sock",
+            "--doctor",
+            "--json",
+        ])
+        .env("OWO_HOME", owo_home.path())
+        .env("OWO_PRINT_SLICER_BIN", &fake_slicer)
+        .output()?;
+    assert!(!bad_sock_mode.status.success());
+    let bad_sock_report: Value = serde_json::from_slice(&bad_sock_mode.stdout)?;
+    assert_eq!(bad_sock_report["ok"], json!(false));
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
+
     Ok(())
 }
 
@@ -386,8 +405,10 @@ async fn tier2_daemon_startup_expands_owo_home_seeds_h2c_presets_and_runs_with_z
     let owo_home = TempDirGuard::new("fresh")?;
     let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
+    fs::set_permissions(&run_dir, Permissions::from_mode(0o700))?;
     let sock_path = run_dir.join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
     let fake_slicer = create_fake_slicer_bin(owo_home.path())?;
 
     let bin = env!("CARGO_BIN_EXE_owo-printd");
@@ -473,8 +494,10 @@ async fn tier2_daemon_startup_loads_configured_printers_nonblocking_and_preserve
     let owo_home = TempDirGuard::new("cfg")?;
     let run_dir = owo_home.path().join("global/run");
     fs::create_dir_all(&run_dir)?;
+    fs::set_permissions(&run_dir, Permissions::from_mode(0o700))?;
     let sock_path = run_dir.join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o600))?;
     let fake_slicer = create_fake_slicer_bin(owo_home.path())?;
 
     // Place config in a shared 0755 dir to verify --config startup never chmods arbitrary parents.

@@ -20,13 +20,11 @@
 use std::env;
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -62,7 +60,6 @@ use tokio::time::{sleep, timeout};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-const MAX_RECV_CMSG_FDS: usize = 8;
 const CLI_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -802,160 +799,35 @@ fn assert_screaming_snake_case(code: &str) {
     );
 }
 
-fn set_fd_cloexec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: `F_GETFD` takes no variadic argument.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if (flags & libc::FD_CLOEXEC) != 0 {
-        return Ok(());
-    }
-    // SAFETY: `F_SETFD` takes a single `c_int` flag mask.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn try_recv_one_fd(sock_fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, OwnedFd)> {
-    if buf.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SCM_RIGHTS recvmsg requires a non-empty payload buffer",
-        ));
-    }
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
-        iov_len: buf.len(),
-    };
-    let fd_array_bytes = (MAX_RECV_CMSG_FDS * size_of::<RawFd>()) as libc::c_uint;
-    // SAFETY: `CMSG_SPACE` is a pure size calculation.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_array_bytes) } as usize;
-    let mut cmsg_buf = vec![u64::MAX; cmsg_space.div_ceil(size_of::<u64>())];
-    // SAFETY: `msghdr` is plain C POD valid when zeroed.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-
-    let received_bytes = loop {
-        msg.msg_controllen = cmsg_space as _;
-        msg.msg_flags = 0;
-        // SAFETY: `msg`, `iov`, `buf`, and `cmsg_buf` remain live across `recvmsg`.
-        let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, 0) };
-        if rc >= 0 {
-            break rc as usize;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    };
-
-    let mut received_fds: Vec<OwnedFd> = Vec::new();
-    let mut cloexec_err: Option<io::Error> = None;
-    let ctrl_start = cmsg_buf.as_ptr() as usize;
-    let ctrl_len = (msg.msg_controllen as usize).min(cmsg_space);
-    let ctrl_end = ctrl_start.saturating_add(ctrl_len);
-    // SAFETY: `CMSG_LEN(0)` computes the fixed header overhead of `cmsghdr`.
-    let cmsg_hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
-    // SAFETY: `msg` was populated by a successful `recvmsg` call with `cmsg_buf` live.
-    let mut cmsg = if ctrl_len >= size_of::<libc::cmsghdr>() {
-        NonNull::new(unsafe { libc::CMSG_FIRSTHDR(&msg) })
-    } else {
-        None
-    };
-
-    while let Some(cmsg_nn) = cmsg {
-        let cmsg_ptr = cmsg_nn.as_ptr();
-        let cmsg_addr = cmsg_ptr as usize;
-        if cmsg_addr < ctrl_start
-            || cmsg_addr.saturating_add(size_of::<libc::cmsghdr>()) > ctrl_end
-        {
-            break;
-        }
-        // SAFETY: `cmsg_nn` is bounds-checked inside `[ctrl_start, ctrl_end)`.
-        let hdr = unsafe { ptr::read_unaligned(cmsg_ptr) };
-        let (level, ty, raw_len) = (hdr.cmsg_level, hdr.cmsg_type, hdr.cmsg_len as usize);
-        if raw_len < size_of::<libc::cmsghdr>() {
-            break;
-        }
-        let bounded_len = raw_len.min(ctrl_end.saturating_sub(cmsg_addr));
-        if level == libc::SOL_SOCKET && ty == libc::SCM_RIGHTS && bounded_len > cmsg_hdr_len {
-            // SAFETY: `CMSG_DATA` returns a pointer inside `cmsg_buf`.
-            let data_ptr = unsafe { libc::CMSG_DATA(cmsg_ptr) };
-            let data_addr = data_ptr as usize;
-            let max_data_bytes = ctrl_end.saturating_sub(data_addr);
-            let data_bytes = bounded_len.saturating_sub(cmsg_hdr_len).min(max_data_bytes);
-            let count = data_bytes / size_of::<RawFd>();
-            for idx in 0..count {
-                // SAFETY: `idx * size_of::<RawFd>()` stays within `[data_addr, ctrl_end)`.
-                let raw = unsafe {
-                    ptr::read_unaligned(data_ptr.add(idx * size_of::<RawFd>()).cast::<RawFd>())
-                };
-                if raw >= 0 {
-                    // SAFETY: `raw` is a fresh FD installed by the kernel via `recvmsg`.
-                    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-                    if cloexec_err.is_none()
-                        && let Err(err) = set_fd_cloexec(owned.as_raw_fd())
-                    {
-                        cloexec_err = Some(err);
-                    }
-                    received_fds.push(owned);
-                }
-            }
-        }
-        // SAFETY: Advances to the next control header within `cmsg_buf` or returns null.
-        let next = NonNull::new(unsafe { libc::CMSG_NXTHDR(&msg, cmsg_ptr) });
-        if let Some(next_nn) = next
-            && (next_nn.as_ptr() as usize) <= cmsg_addr
-        {
-            break;
-        }
-        cmsg = next;
-    }
-
-    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SCM_RIGHTS control message truncated",
-        ));
-    }
-    if received_bytes == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "EOF waiting for SCM_RIGHTS FD",
-        ));
-    }
-    if let Some(err) = cloexec_err {
-        return Err(err);
-    }
-    if received_fds.len() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("expected exactly 1 SCM_RIGHTS FD, received {}", received_fds.len()),
-        ));
-    }
-    let Some(fd) = received_fds.pop() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing SCM_RIGHTS FD",
-        ));
-    };
-    Ok((received_bytes, fd))
-}
-
 async fn recv_one_fd_async(stream: &UnixStream, buf: &mut [u8]) -> TestResult<(usize, OwnedFd)> {
     loop {
         stream.readable().await?;
-        match stream.try_io(Interest::READABLE, || {
-            try_recv_one_fd(stream.as_raw_fd(), buf)
-        }) {
+        let mut ctl_err: Option<owo_ctl::error::CtlError> = None;
+        let res = stream.try_io(Interest::READABLE, || {
+            match owo_ctl::stream::recv_stream_fd(
+                stream.as_raw_fd(),
+                buf,
+                owo_ctl::stream::StreamFdKind::Shm,
+            ) {
+                Ok(pair) => Ok(pair),
+                Err(owo_ctl::error::CtlError::Timeout(_)) => {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+                Err(err) => {
+                    ctl_err = Some(err);
+                    Err(io::Error::other("owo-ctl recv_stream_fd failed"))
+                }
+            }
+        });
+        match res {
             Ok(pair) => return Ok(pair),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                if let Some(ctl) = ctl_err {
+                    return Err(ctl.into());
+                }
+                return Err(err.into());
+            }
         }
     }
 }

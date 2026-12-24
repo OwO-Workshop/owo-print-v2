@@ -489,6 +489,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "owo-ctl"
+version = "2.0.0"
+source = "git+https://github.com/OwO-Workshop/owo-core?rev=12adb5c423eacd02afd05647f2b2856030a7bf73#12adb5c423eacd02afd05647f2b2856030a7bf73"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "owo-printd"
 version = "2.0.0"
 dependencies = [
@@ -496,6 +506,7 @@ dependencies = [
  "core-foundation",
  "libc",
  "md-5",
+ "owo-ctl",
  "quick-xml",
  "rcgen",
  "rumqttc",

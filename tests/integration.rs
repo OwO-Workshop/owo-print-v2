@@ -24,8 +24,8 @@ use owo_printd::core::domain::{
 };
 use owo_printd::core::error::PrintError;
 use owo_printd::daemon::{
-    ReconnectConfig, connect_and_run_with_shutdown, read_json_frame, run_daemon_session,
-    write_json_frame,
+    ReconnectConfig, connect_and_run_with_shutdown, connect_and_run_with_shutdown_camera_and_policy,
+    read_json_frame, run_daemon_session, write_json_frame,
 };
 use owo_printd::models::ModelLibrary;
 use owo_printd::service::{PRINT_SERVICE_ID, PRINT_STATUS_STATE_KEY, PrintService, PrinterEntry};
@@ -202,12 +202,16 @@ async fn accept_minimal_handshake(
 
 #[tokio::test]
 async fn daemon_reconnects_after_owod_socket_drop() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
     let base = TempDirGuard::new("opd-reconn")?;
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
     let sock_path = base.path().join("owod.sock");
 
     let models = ModelLibrary::open(base.path().join("models"))?;
     let svc = Arc::new(PrintService::new(models));
     let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sock_clone = sock_path.clone();
@@ -242,9 +246,13 @@ async fn daemon_reconnects_after_owod_socket_drop() -> Result<(), Box<dyn std::e
 
 #[tokio::test]
 async fn daemon_binary_exits_gracefully_on_sigterm() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
     let base = TempDirGuard::new("opd-sigterm")?;
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
     let sock_path = base.path().join("owod.sock");
     let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
     let bin_path = env!("CARGO_BIN_EXE_owo-printd");
     let child = ChildGuard::new(
@@ -416,6 +424,292 @@ fn owo_component_manifest_conforms_to_v2_schema() -> Result<(), Box<dyn std::err
         json!("Contents/MacOS/owo-printd")
     );
     assert_eq!(manifest["doctor"]["args"], json!(["--doctor"]));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_connect_rejects_symlink_and_bad_modes_with_security_halt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let base = TempDirGuard::new("opd-adv-mode")?;
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let svc = Arc::new(PrintService::new(models));
+    let cfg = ReconnectConfig {
+        initial_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(60),
+    };
+
+    // 1. World/group-accessible parent directory (0755) must halt immediately, not connect or retry.
+    let bad_dir = base.path().join("bad-dir");
+    fs::create_dir_all(&bad_dir)?;
+    fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755))?;
+    let bad_dir_sock = bad_dir.join("owod.sock");
+    let _bad_dir_listener = UnixListener::bind(&bad_dir_sock)?;
+    fs::set_permissions(&bad_dir_sock, fs::Permissions::from_mode(0o600))?;
+    let (_tx1, rx1) = watch::channel(false);
+    let res_dir = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(&bad_dir_sock, Arc::clone(&svc), cfg, rx1),
+    )
+    .await?;
+    assert!(
+        res_dir.as_ref().is_err_and(|e| e.is_security_halted()),
+        "0755 socket parent dir must fail closed with SecurityHalted, got: {res_dir:?}"
+    );
+
+    // 2. Group/world-readable socket file (0644) in a 0700 dir must halt immediately.
+    let good_dir = base.path().join("good-dir");
+    fs::create_dir_all(&good_dir)?;
+    fs::set_permissions(&good_dir, fs::Permissions::from_mode(0o700))?;
+    let bad_sock = good_dir.join("owod.sock");
+    let _bad_sock_listener = UnixListener::bind(&bad_sock)?;
+    fs::set_permissions(&bad_sock, fs::Permissions::from_mode(0o644))?;
+    let (_tx2, rx2) = watch::channel(false);
+    let res_sock = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(&bad_sock, Arc::clone(&svc), cfg, rx2),
+    )
+    .await?;
+    assert!(
+        res_sock.as_ref().is_err_and(|e| e.is_security_halted()),
+        "0644 socket file must fail closed with SecurityHalted, got: {res_sock:?}"
+    );
+
+    // 3. Symlink socket path pointing to a 0600 socket must halt immediately.
+    let real_sock = good_dir.join("real.sock");
+    let _real_listener = UnixListener::bind(&real_sock)?;
+    fs::set_permissions(&real_sock, fs::Permissions::from_mode(0o600))?;
+    let sym_sock = good_dir.join("link.sock");
+    symlink(&real_sock, &sym_sock)?;
+    let (_tx3, rx3) = watch::channel(false);
+    let res_sym = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(&sym_sock, Arc::clone(&svc), cfg, rx3),
+    )
+    .await?;
+    assert!(
+        res_sym.as_ref().is_err_and(|e| e.is_security_halted()),
+        "symlink socket must fail closed with SecurityHalted, got: {res_sym:?}"
+    );
+
+    // 4. Symlink parent directory must halt immediately.
+    let sym_dir = base.path().join("sym-dir");
+    symlink(&good_dir, &sym_dir)?;
+    let sym_dir_sock = sym_dir.join("real.sock");
+    let (_tx4, rx4) = watch::channel(false);
+    let res_sym_dir = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(&sym_dir_sock, Arc::clone(&svc), cfg, rx4),
+    )
+    .await?;
+    assert!(
+        res_sym_dir.as_ref().is_err_and(|e| e.is_security_halted()),
+        "symlink parent dir must fail closed with SecurityHalted, got: {res_sym_dir:?}"
+    );
+
+    // 5. Untrusted peer (Team-ID mismatch under PeerAuthPolicy) must halt immediately.
+    let untrusted_policy = owo_ctl::PeerAuthPolicy {
+        verify_code_signing: true,
+        required_team_id: Some("UNTRUSTED0".to_owned()),
+        ..owo_ctl::PeerAuthPolicy::default()
+    };
+    let (_tx5, rx5) = watch::channel(false);
+    let res_untrusted = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown_camera_and_policy(
+            &real_sock,
+            Arc::clone(&svc),
+            None,
+            cfg,
+            untrusted_policy,
+            rx5,
+        ),
+    )
+    .await?;
+    assert!(
+        res_untrusted.as_ref().is_err_and(|e| e.is_security_halted()),
+        "untrusted peer must fail closed with SecurityHalted, got: {res_untrusted:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_framing_rejects_deep_json_and_reserved_header_bits()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. JSON nesting depth > 64 (depth 65) must be rejected fail-closed by read_json_frame.
+    let (mut writer, mut reader) = UnixStream::pair()?;
+    let mut deep = String::new();
+    for _ in 0..65 {
+        deep.push('[');
+    }
+    for _ in 0..65 {
+        deep.push(']');
+    }
+    let deep_bytes = deep.as_bytes();
+    let len = u32::try_from(deep_bytes.len())?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(deep_bytes).await?;
+    writer.flush().await?;
+
+    let deep_res = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut reader)).await?;
+    assert!(
+        deep_res.is_err(),
+        "JSON depth 65 (> MAX_JSON_DEPTH=64) must be rejected, got: {deep_res:?}"
+    );
+
+    // 2. Reserved/non-JSON 0xC000_0000 header bits (bit 30 CBOR, bit 31 inband, both) must fail closed.
+    for word in [0x4000_0002u32, 0x8000_0002u32, 0xC000_0002u32] {
+        let (mut w, mut r) = UnixStream::pair()?;
+        w.write_all(&word.to_be_bytes()).await?;
+        w.write_all(b"{}").await?;
+        w.flush().await?;
+        let res = tokio::time::timeout(Duration::from_secs(2), read_json_frame(&mut r)).await?;
+        assert!(
+            res.is_err(),
+            "frame header {word:#010x} must be rejected, got: {res:?}"
+        );
+    }
+
+    // 3. Live run_daemon_session must also fail closed on overly deep inbound JSON frames.
+    let base = TempDirGuard::new("opd-adv-sess")?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let svc = Arc::new(PrintService::new(models));
+    let (mut server, client) = UnixStream::pair()?;
+    let session = tokio::spawn(run_daemon_session(client, Arc::clone(&svc)));
+    let _ = accept_minimal_handshake(&mut server).await?;
+
+    server.write_all(&len.to_be_bytes()).await?;
+    server.write_all(deep_bytes).await?;
+    server.flush().await?;
+    let sess_res = tokio::time::timeout(Duration::from_secs(2), session).await??;
+    assert!(
+        sess_res.is_err(),
+        "live daemon session must reject JSON depth > 64, got: {sess_res:?}"
+    );
+
+    // 4. Live run_daemon_session must also fail closed on 0xC000_0000 reserved header words.
+    let (mut server2, client2) = UnixStream::pair()?;
+    let session2 = tokio::spawn(run_daemon_session(client2, svc));
+    let _ = accept_minimal_handshake(&mut server2).await?;
+
+    server2.write_all(&0xC000_0002u32.to_be_bytes()).await?;
+    server2.write_all(b"{}").await?;
+    server2.flush().await?;
+    let sess_res2 = tokio::time::timeout(Duration::from_secs(2), session2).await??;
+    assert!(
+        sess_res2.is_err(),
+        "live daemon session must reject 0xC000_0000 header, got: {sess_res2:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_conflict()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = TempDirGuard::new("opd-adv-hs")?;
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let svc = Arc::new(PrintService::new(models));
+    let cfg = ReconnectConfig {
+        initial_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(60),
+    };
+
+    // 1. Invalid path (`..` traversal) fails immediately before entering reconnect loop.
+    let (_tx_inv, rx_inv) = watch::channel(false);
+    let inv_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(
+            Path::new("/tmp/../etc/owod.sock"),
+            Arc::clone(&svc),
+            cfg,
+            rx_inv,
+        ),
+    )
+    .await?;
+    assert!(inv_res.is_err(), "traversal path must fail immediately");
+
+    // 2. Handshake rejection with UNAUTHORIZED or PTY_ANCESTRY_DENIED halts with SecurityHalted.
+    for code in ["UNAUTHORIZED", "PTY_ANCESTRY_DENIED"] {
+        let sock_path = base.path().join(format!("{code}.sock"));
+        let listener = UnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+        let server = tokio::spawn(async move {
+            if let Ok((mut conn, _)) = listener.accept().await
+                && let Ok(Some(hello)) = read_json_frame(&mut conn).await
+            {
+                let _ = write_json_frame(
+                    &mut conn,
+                    &json!({
+                        "type": "res",
+                        "id": hello["id"],
+                        "ok": false,
+                        "error": { "code": code, "message": "denied by policy" }
+                    }),
+                )
+                .await;
+            }
+        });
+        let (_tx, rx) = watch::channel(false);
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_and_run_with_shutdown(&sock_path, Arc::clone(&svc), cfg, rx),
+        )
+        .await?;
+        assert!(
+            res.as_ref().is_err_and(|e| e.is_security_halted()),
+            "handshake {code} must trigger SecurityHalted without retry, got: {res:?}"
+        );
+        let _ = server.await;
+    }
+
+    // 3. service.register rejection with CONFLICT exits cleanly (Ok(()), zero retry).
+    let conflict_sock = base.path().join("conflict.sock");
+    let listener = UnixListener::bind(&conflict_sock)?;
+    fs::set_permissions(&conflict_sock, fs::Permissions::from_mode(0o600))?;
+    let server = tokio::spawn(async move {
+        if let Ok((mut conn, _)) = listener.accept().await
+            && let Ok(Some(hello)) = read_json_frame(&mut conn).await
+        {
+            let _ = write_json_frame(
+                &mut conn,
+                &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
+            )
+            .await;
+            if let Ok(Some(reg)) = read_json_frame(&mut conn).await {
+                let _ = write_json_frame(
+                    &mut conn,
+                    &json!({
+                        "type": "res",
+                        "id": reg["id"],
+                        "ok": false,
+                        "error": { "code": "CONFLICT", "message": "already registered" }
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+    let (_tx_c, rx_c) = watch::channel(false);
+    let conflict_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(&conflict_sock, svc, cfg, rx_c),
+    )
+    .await?;
+    assert!(
+        conflict_res.is_ok(),
+        "duplicate service CONFLICT must exit cleanly without retry, got: {conflict_res:?}"
+    );
+    let _ = server.await;
 
     Ok(())
 }

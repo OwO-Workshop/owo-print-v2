@@ -27,6 +27,7 @@ sim = []
 async-trait = "0.1"
 libc = "0.2"
 md-5 = { version = "0.10", default-features = false }
+owo-ctl = { git = "https://github.com/OwO-Workshop/owo-core", rev = "12adb5c423eacd02afd05647f2b2856030a7bf73" }
 quick-xml = { version = "0.42", default-features = false }
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

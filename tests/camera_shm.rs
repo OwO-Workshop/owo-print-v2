@@ -4,9 +4,7 @@
 //! seqlock verification, `stream.close` / disconnect teardown, and mock TLS RTSPS (`:322`)
 //! keep-alive, stall timeout, and `TEARDOWN`.
 
-use std::mem::size_of;
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
-use std::ptr::{self, NonNull};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,41 +33,7 @@ use tokio::time::{sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Test-only `SCM_RIGHTS` sender mirroring `owod/src/hub.rs` -> `owo-ctl/src/stream.rs`.
-fn send_stream_fd(sock_fd: RawFd, payload: &[u8], fd: BorrowedFd<'_>) -> TestResult<usize> {
-    let mut iov = libc::iovec {
-        iov_base: payload.as_ptr() as *mut libc::c_void,
-        iov_len: payload.len(),
-    };
-    let fd_bytes = size_of::<RawFd>() as libc::c_uint;
-    // SAFETY: `CMSG_SPACE` is a pure size calculation.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
-    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(size_of::<u64>())];
-    // SAFETY: `msghdr` is a plain C POD struct valid when zeroed.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = cmsg_space as _;
-    // SAFETY: `msg_control` is 8-byte aligned and sized via `CMSG_SPACE`.
-    let cmsg_nn = NonNull::new(unsafe { libc::CMSG_FIRSTHDR(&msg) })
-        .ok_or("CMSG_FIRSTHDR returned null")?;
-    let cmsg = cmsg_nn.as_ptr();
-    let raw_fd = fd.as_raw_fd();
-    // SAFETY: `cmsg` points within `cmsg_buf` with room for one `RawFd`.
-    unsafe {
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes) as _;
-        ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), raw_fd);
-    }
-    // SAFETY: `msg`, `iov`, `payload`, and `cmsg_buf` stay live across `sendmsg`.
-    let rc = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(rc as usize)
-}
+use owo_ctl::stream::send_stream_fd;
 
 struct SyntheticRgbaCameraProvider {
     width: u32,
@@ -287,7 +251,7 @@ async fn owod_stream_open_scm_rights_pumps_rgba8_owor_frames_and_cleans_up_on_st
         u32::from_le_bytes(raw_payload[16..20].try_into()?),
         OWOR_FORMAT_RGBA8
     );
-    assert!(decode_owor_rgba8_frame(&raw_payload).is_some());
+    assert!(decode_owor_rgba8_frame(&raw_payload).is_ok());
 
     // Send stream.close and verify the upstream camera pump stops promptly.
     write_json_frame(
@@ -343,7 +307,7 @@ async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_i
 
     let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
     let stream_id: u32 = 19;
-    // Also verify `transport: "shm"` + `purpose: "print_camera:<printer_id>"`.
+    // Verify `transport: "shm"` + `StreamOpenNotify` `extra.device_id` routing.
     write_json_frame(
         &mut hub,
         &json!({
@@ -351,8 +315,9 @@ async fn owod_session_disconnect_cancels_active_camera_pump_and_routes_printer_i
             "method": "stream.open",
             "params": {
                 "stream_id": stream_id,
-                "purpose": "print_camera:h2c-studio",
+                "purpose": "print_camera",
                 "transport": "shm",
+                "device_id": "h2c-studio",
             }
         }),
     )

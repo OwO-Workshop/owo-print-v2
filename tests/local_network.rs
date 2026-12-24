@@ -5,6 +5,7 @@
 //! `EHOSTUNREACH` translation, and `auth.perm_report` reporting.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -478,8 +479,10 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
     assert!(matches!(offline, PermReportDelivery::SkippedOffline(_)));
 
     // 2. Mock owod accepting hello + auth.perm_report returns Reported.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let ok_sock = dir.path().join("owod-ok.sock");
     let listener = UnixListener::bind(&ok_sock)?;
+    fs::set_permissions(&ok_sock, fs::Permissions::from_mode(0o600))?;
     let server = tokio::spawn(async move {
         let Ok((mut stream, _)) = listener.accept().await else {
             return Err::<Value, String>("accept failed".to_owned());
@@ -567,6 +570,7 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
     // 3. Pre-#447 owod/auth returning ok: false is tolerated cleanly as UnsupportedOrRejected.
     let reject_sock = dir.path().join("owod-reject.sock");
     let reject_listener = UnixListener::bind(&reject_sock)?;
+    fs::set_permissions(&reject_sock, fs::Permissions::from_mode(0o600))?;
     let reject_server = tokio::spawn(async move {
         if let Ok((mut stream, _)) = reject_listener.accept().await
             && let Ok(Some(hello)) = read_json_frame(&mut stream).await
@@ -602,6 +606,18 @@ async fn report_local_network_permission_delivers_over_owod_and_tolerates_offlin
         PermReportDelivery::UnsupportedOrRejected(_)
     ));
     let _ = reject_server.await;
+
+    // 4. Insecure 0644 socket must be refused fail-closed before connecting.
+    let bad_mode_sock = dir.path().join("owod-bad.sock");
+    let _bad_listener = UnixListener::bind(&bad_mode_sock)?;
+    fs::set_permissions(&bad_mode_sock, fs::Permissions::from_mode(0o644))?;
+    let refused = report_local_network_permission_best_effort(
+        &bad_mode_sock,
+        LocalNetworkStatus::Granted,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(refused, PermReportDelivery::SkippedOffline(_)));
 
     Ok(())
 }
