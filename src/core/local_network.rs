@@ -13,7 +13,11 @@ use tokio::net::UnixStream;
 
 use crate::core::error::PrintError;
 use crate::core::lan_guard::LanSocketAddr;
-use crate::daemon::{MAX_FRAME_BYTES, OWO_CTL_PROTOCOL, OWO_CTL_VERSION, read_json_frame, write_json_frame};
+use crate::daemon::{
+    MAX_FRAME_BYTES, OWO_CTL_PROTOCOL, OWO_CTL_VERSION, connect_verified_async,
+    default_peer_auth_policy_async, read_json_frame, reverify_post_hello_peer_async,
+    write_json_frame,
+};
 
 /// Canonical macOS bundle identifier for `OwO Print.app`.
 pub const PRINT_BUNDLE_ID: &str = "dev.owo.printd";
@@ -294,8 +298,17 @@ async fn send_perm_report_once(
     status: LocalNetworkStatus,
     call_timeout_ms: u64,
 ) -> PermReportDelivery {
-    let mut stream = match UnixStream::connect(socket_path).await {
-        Ok(s) => s,
+    let policy = match default_peer_auth_policy_async().await {
+        Ok(p) => p,
+        Err(err) => {
+            return PermReportDelivery::SkippedOffline(format!(
+                "peer-auth policy unavailable for {}: {err}",
+                socket_path.display()
+            ));
+        }
+    };
+    let (mut stream, peer) = match connect_verified_async(socket_path, &policy).await {
+        Ok(pair) => pair,
         Err(err) => {
             return PermReportDelivery::SkippedOffline(format!(
                 "unable to connect to {}: {err}",
@@ -336,6 +349,13 @@ async fn send_perm_report_once(
             ));
         }
         Err(msg) => return PermReportDelivery::SkippedOffline(msg),
+    }
+
+    if let Err(err) = reverify_post_hello_peer_async(&stream, &peer, &policy).await {
+        return PermReportDelivery::SkippedOffline(format!(
+            "post-hello peer re-verification failed on {}: {err}",
+            socket_path.display()
+        ));
     }
 
     let call = build_auth_perm_report_service_call_with_timeout(3, status, call_timeout_ms);

@@ -11,7 +11,6 @@
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -40,7 +39,7 @@ use owo_printd::core::{
     preflight_local_network_blocking, report_local_network_permission_best_effort,
     translate_print_error,
 };
-use owo_printd::daemon::{connect_and_run, resolve_socket_path};
+use owo_printd::daemon::{connect_and_run, default_peer_auth_policy, resolve_socket_path};
 use owo_printd::models::{ModelLibrary, STARTER_BENCHY_FILENAME, default_models_dir};
 use owo_printd::service::{PrintService, PrinterEntry};
 use owo_printd::slicer::{
@@ -161,16 +160,30 @@ struct DoctorReport {
 }
 
 fn check_owod_socket(socket_path: &Path) -> DoctorCheck {
-    match StdUnixStream::connect(socket_path) {
-        Ok(_stream) => DoctorCheck {
+    let policy = match default_peer_auth_policy() {
+        Ok(p) => p,
+        Err(err) => {
+            return DoctorCheck {
+                id: "owod_socket",
+                status: DoctorStatus::Fail,
+                detail: format!("peer-auth policy error for {}: {err}", socket_path.display()),
+            };
+        }
+    };
+    match owo_ctl::transport::connect_verified_with_policy(
+        socket_path,
+        Duration::from_secs(2),
+        &policy,
+    ) {
+        Ok((_stream, _peer)) => DoctorCheck {
             id: "owod_socket",
             status: DoctorStatus::Pass,
-            detail: format!("connected to {}", socket_path.display()),
+            detail: format!("verified connection to {}", socket_path.display()),
         },
         Err(err) => DoctorCheck {
             id: "owod_socket",
             status: DoctorStatus::Fail,
-            detail: format!("unable to dial {}: {err}", socket_path.display()),
+            detail: format!("unable to verify {}: {err}", socket_path.display()),
         },
     }
 }
@@ -1487,8 +1500,10 @@ mod tests {
     fn onboard_and_doctor_with_in_memory_store_round_trip_without_leaking_secrets()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = temp_dir("doctor-roundtrip")?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         let sock_path = root.join("owod.sock");
         let _listener = StdUnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
         let config_path = root.join("products/print/config.toml");
         let models_dir = root.join("products/print/models");

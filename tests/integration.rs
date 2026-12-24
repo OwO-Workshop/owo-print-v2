@@ -609,3 +609,107 @@ async fn adversarial_framing_rejects_deep_json_and_reserved_header_bits()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn adversarial_handshake_errors_halt_on_security_and_exit_cleanly_on_conflict()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = TempDirGuard::new("opd-adv-hs")?;
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
+    let models = ModelLibrary::open(base.path().join("models"))?;
+    let svc = Arc::new(PrintService::new(models));
+    let cfg = ReconnectConfig {
+        initial_backoff: Duration::from_secs(30),
+        max_backoff: Duration::from_secs(60),
+    };
+
+    // 1. Invalid path (`..` traversal) fails immediately before entering reconnect loop.
+    let (_tx_inv, rx_inv) = watch::channel(false);
+    let inv_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(
+            Path::new("/tmp/../etc/owod.sock"),
+            Arc::clone(&svc),
+            cfg,
+            rx_inv,
+        ),
+    )
+    .await?;
+    assert!(inv_res.is_err(), "traversal path must fail immediately");
+
+    // 2. Handshake rejection with UNAUTHORIZED or PTY_ANCESTRY_DENIED halts with SecurityHalted.
+    for code in ["UNAUTHORIZED", "PTY_ANCESTRY_DENIED"] {
+        let sock_path = base.path().join(format!("{code}.sock"));
+        let listener = UnixListener::bind(&sock_path)?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+        let server = tokio::spawn(async move {
+            if let Ok((mut conn, _)) = listener.accept().await
+                && let Ok(Some(hello)) = read_json_frame(&mut conn).await
+            {
+                let _ = write_json_frame(
+                    &mut conn,
+                    &json!({
+                        "type": "res",
+                        "id": hello["id"],
+                        "ok": false,
+                        "error": { "code": code, "message": "denied by policy" }
+                    }),
+                )
+                .await;
+            }
+        });
+        let (_tx, rx) = watch::channel(false);
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_and_run_with_shutdown(&sock_path, Arc::clone(&svc), cfg, rx),
+        )
+        .await?;
+        assert!(
+            res.as_ref().is_err_and(|e| e.is_security_halted()),
+            "handshake {code} must trigger SecurityHalted without retry, got: {res:?}"
+        );
+        let _ = server.await;
+    }
+
+    // 3. service.register rejection with CONFLICT exits cleanly (Ok(()), zero retry).
+    let conflict_sock = base.path().join("conflict.sock");
+    let listener = UnixListener::bind(&conflict_sock)?;
+    fs::set_permissions(&conflict_sock, fs::Permissions::from_mode(0o600))?;
+    let server = tokio::spawn(async move {
+        if let Ok((mut conn, _)) = listener.accept().await
+            && let Ok(Some(hello)) = read_json_frame(&mut conn).await
+        {
+            let _ = write_json_frame(
+                &mut conn,
+                &json!({ "type": "res", "id": hello["id"], "ok": true, "result": {} }),
+            )
+            .await;
+            if let Ok(Some(reg)) = read_json_frame(&mut conn).await {
+                let _ = write_json_frame(
+                    &mut conn,
+                    &json!({
+                        "type": "res",
+                        "id": reg["id"],
+                        "ok": false,
+                        "error": { "code": "CONFLICT", "message": "already registered" }
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+    let (_tx_c, rx_c) = watch::channel(false);
+    let conflict_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        connect_and_run_with_shutdown(&conflict_sock, svc, cfg, rx_c),
+    )
+    .await?;
+    assert!(
+        conflict_res.is_ok(),
+        "duplicate service CONFLICT must exit cleanly without retry, got: {conflict_res:?}"
+    );
+    let _ = server.await;
+
+    Ok(())
+}

@@ -114,12 +114,16 @@ impl ShmCameraWriter {
         if seq == 0 {
             return None;
         }
-        let decoded = decode_owor_rgba8_frame(&buf).ok()?;
+        let (width, height, timestamp_ms) = {
+            let decoded = decode_owor_rgba8_frame(&buf).ok()?;
+            (decoded.width, decoded.height, decoded.timestamp_ms)
+        };
+        buf.drain(..OWOR_HEADER_BYTES);
         Some(OworRgba8Frame {
-            width: decoded.width,
-            height: decoded.height,
-            timestamp_ms: decoded.timestamp_ms,
-            rgba: decoded.rgba.to_vec(),
+            width,
+            height,
+            timestamp_ms,
+            rgba: buf,
         })
     }
 }

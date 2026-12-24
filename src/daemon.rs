@@ -9,17 +9,19 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use owo_ctl::error::CtlError;
+use owo_ctl::error::{CtlError, ErrorObject};
 use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
 use owo_ctl::stream::{StreamFdKind, StreamTransport};
-use owo_ctl::{StreamOpenNotify, is_launchd_socket_activation_peer, is_security_error};
+use owo_ctl::{
+    StreamOpenNotify, is_conflict_error, is_launchd_socket_activation_peer, is_security_error,
+};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
@@ -106,17 +108,6 @@ pub enum DaemonError {
 }
 
 impl DaemonError {
-    /// Classifies a [`CtlError`] into terminal [`Self::SecurityHalted`] on any host-security
-    /// violation (`is_security_error`) or retryable/framing [`Self::Ctl`] otherwise.
-    #[must_use]
-    pub fn from_ctl(err: CtlError) -> Self {
-        if is_security_error(&err) {
-            Self::SecurityHalted(err)
-        } else {
-            Self::Ctl(err)
-        }
-    }
-
     /// Returns `true` when this error is a terminal host-security violation (`SecurityHalted`).
     #[must_use]
     pub const fn is_security_halted(&self) -> bool {
@@ -126,7 +117,11 @@ impl DaemonError {
 
 impl From<CtlError> for DaemonError {
     fn from(err: CtlError) -> Self {
-        Self::from_ctl(err)
+        if is_security_error(&err) {
+            Self::SecurityHalted(err)
+        } else {
+            Self::Ctl(err)
+        }
     }
 }
 
@@ -173,6 +168,12 @@ pub fn resolve_socket_path(cli_socket: Option<&Path>) -> Result<PathBuf, DaemonE
 /// verification in release builds (or when `OWO_ENFORCE_CODE_SIGNING=1`).
 pub fn default_peer_auth_policy() -> Result<PeerAuthPolicy, DaemonError> {
     Ok(owo_ctl::resolve_current_build_peer_auth()?.peer_policy)
+}
+
+pub(crate) async fn default_peer_auth_policy_async() -> Result<PeerAuthPolicy, DaemonError> {
+    tokio::task::spawn_blocking(default_peer_auth_policy)
+        .await
+        .map_err(|err| DaemonError::Protocol(format!("peer-auth policy task join error: {err}")))?
 }
 
 fn build_hello_params(pid: u32, version: &str, instance_id: &str) -> Value {
@@ -339,69 +340,35 @@ impl FrameReader {
             }
             self.body_pos += n;
             if self.body_pos == self.body.len() {
-                let val = decode_json_frame_payload(&self.body)?;
+                let res = decode_json_frame_payload(&self.body);
                 self.header_pos = 0;
                 self.body_pos = 0;
                 self.body.clear();
-                return Ok(Some(val));
+                return res.map(Some);
             }
         }
     }
 }
 
-/// Async wrapper around `owo_ctl::stream::recv_stream_fd` bridging non-blocking `EAGAIN`
+/// Async wrapper around non-blocking `owo_ctl::stream` reads bridging `EAGAIN`
 /// (`CtlError::Timeout`) back to `io::ErrorKind::WouldBlock` so Tokio clears readiness.
-async fn recv_stream_fd_async(
+async fn try_ctl_read_async<T>(
     stream: &UnixStream,
-    buf: &mut [u8],
-    expected_kind: StreamFdKind,
-) -> Result<(usize, OwnedFd), DaemonError> {
+    mut op: impl FnMut(RawFd) -> Result<T, CtlError>,
+) -> Result<T, DaemonError> {
     loop {
         stream.readable().await?;
         let mut ctl_err: Option<CtlError> = None;
-        let res = stream.try_io(Interest::READABLE, || {
-            match owo_ctl::stream::recv_stream_fd(stream.as_raw_fd(), buf, expected_kind) {
-                Ok(pair) => Ok(pair),
-                Err(CtlError::Timeout(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-                Err(err) => {
-                    ctl_err = Some(err);
-                    Err(io::Error::other("owo-ctl recv_stream_fd failed"))
-                }
-            }
-        });
-        match res {
-            Ok(pair) => return Ok(pair),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+        let res = stream.try_io(Interest::READABLE, || match op(stream.as_raw_fd()) {
+            Ok(val) => Ok(val),
+            Err(CtlError::Timeout(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             Err(err) => {
-                if let Some(ctl) = ctl_err {
-                    return Err(ctl.into());
-                }
-                return Err(DaemonError::Io(err));
-            }
-        }
-    }
-}
-
-/// Async wrapper around `owo_ctl::stream::drain_stream_fd` bridging `WouldBlock` for Tokio.
-async fn drain_stream_fd_async(
-    stream: &UnixStream,
-    expected_kind: StreamFdKind,
-) -> Result<u32, DaemonError> {
-    loop {
-        stream.readable().await?;
-        let mut ctl_err: Option<CtlError> = None;
-        let res = stream.try_io(Interest::READABLE, || {
-            match owo_ctl::stream::drain_stream_fd(stream.as_raw_fd(), expected_kind) {
-                Ok(stream_id) => Ok(stream_id),
-                Err(CtlError::Timeout(_)) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-                Err(err) => {
-                    ctl_err = Some(err);
-                    Err(io::Error::other("owo-ctl drain_stream_fd failed"))
-                }
+                ctl_err = Some(err);
+                Err(io::Error::other("owo-ctl stream read failed"))
             }
         });
         match res {
-            Ok(stream_id) => return Ok(stream_id),
+            Ok(val) => return Ok(val),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
             Err(err) => {
                 if let Some(ctl) = ctl_err {
@@ -543,7 +510,7 @@ async fn handle_inbound_stream_open(
             () = wait_shutdown(shutdown) => return Ok(()),
             res = tokio::time::timeout(
                 STREAM_FD_RECV_TIMEOUT,
-                drain_stream_fd_async(stream, expected_kind),
+                try_ctl_read_async(stream, |fd| owo_ctl::stream::drain_stream_fd(fd, expected_kind)),
             ) => res,
         };
         match drain_res {
@@ -563,7 +530,9 @@ async fn handle_inbound_stream_open(
         () = wait_shutdown(shutdown) => return Ok(()),
         res = tokio::time::timeout(
             STREAM_FD_RECV_TIMEOUT,
-            recv_stream_fd_async(stream, &mut tag, StreamFdKind::Shm),
+            try_ctl_read_async(stream, |fd| {
+                owo_ctl::stream::recv_stream_fd(fd, &mut tag, StreamFdKind::Shm)
+            }),
         ) => res,
     };
     let (n, fd) = match recv_res {
@@ -653,15 +622,20 @@ async fn send_request_expect_ok(
             }
             Some("notify") => {
                 // Drain trailing SCM_RIGHTS FD if a `stream.open` arrives before the main loop
-                // so frame boundaries stay synchronized.
-                if resp.get("method").and_then(Value::as_str) == Some("stream.open")
-                    && let Some(params) = resp.get("params").and_then(Value::as_object).cloned()
-                {
+                // so frame boundaries stay synchronized (and malformed stream.open fails closed).
+                if resp.get("method").and_then(Value::as_str) == Some("stream.open") {
+                    let params = resp
+                        .get("params")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
                     let notify = decode_stream_open_notify(params)?;
                     if let Some(expected_kind) = resolve_stream_fd_kind(&notify) {
                         let _ = tokio::time::timeout(
                             STREAM_FD_RECV_TIMEOUT,
-                            drain_stream_fd_async(stream, expected_kind),
+                            try_ctl_read_async(stream, |fd| {
+                                owo_ctl::stream::drain_stream_fd(fd, expected_kind)
+                            }),
                         )
                         .await
                         .map_err(|_| {
@@ -676,16 +650,10 @@ async fn send_request_expect_ok(
             Some("res") if resp.get("id").and_then(Value::as_u64) == Some(id) => {
                 let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 if !ok {
-                    if resp
-                        .get("error")
-                        .and_then(|e| e.get("code"))
-                        .and_then(Value::as_str)
-                        == Some("UNAUTHORIZED")
+                    if let Some(err_val) = resp.get("error")
+                        && let Ok(err_obj) = serde_json::from_value::<ErrorObject>(err_val.clone())
                     {
-                        return Err(CtlError::PeerAuth(format!(
-                            "'{method}' rejected with UNAUTHORIZED: {resp}"
-                        ))
-                        .into());
+                        return Err(CtlError::Remote(err_obj).into());
                     }
                     return Err(DaemonError::Protocol(format!(
                         "'{method}' rejected by owod: {resp}"
@@ -737,6 +705,34 @@ fn reverify_post_hello_peer(
     Ok(refreshed)
 }
 
+/// Offloads cold-`launchd` post-`hello` peer re-verification to Tokio's blocking pool using a
+/// duplicated `OwnedFd` so cancelling on timeout/shutdown never races closing `stream`.
+pub(crate) async fn reverify_post_hello_peer_async(
+    stream: &UnixStream,
+    initial_peer: &VerifiedPeer,
+    policy: &PeerAuthPolicy,
+) -> Result<VerifiedPeer, DaemonError> {
+    if !is_launchd_socket_activation_peer(initial_peer.euid, initial_peer.pid) {
+        return Ok(initial_peer.clone());
+    }
+    // SAFETY: `F_DUPFD_CLOEXEC` atomically duplicates a live socket descriptor with `FD_CLOEXEC`.
+    let dup_raw = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_raw < 0 {
+        return Err(DaemonError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `dup_raw` is a fresh descriptor returned by `fcntl`.
+    let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+    let peer_clone = initial_peer.clone();
+    let policy_clone = policy.clone();
+    tokio::task::spawn_blocking(move || {
+        reverify_post_hello_peer(&peer_clone, &policy_clone, |p| {
+            owo_ctl::verify_client_peer_with_policy(dup_fd.as_raw_fd(), p)
+        })
+    })
+    .await
+    .map_err(|err| DaemonError::Protocol(format!("peer re-verification task join error: {err}")))?
+}
+
 enum SessionOutcome {
     Shutdown,
     Disconnected,
@@ -765,10 +761,7 @@ async fn perform_handshake(
     // Cold macOS launchd activation (uid == 0, pid == 1) must be re-verified against the real
     // user-UID `owod` peer via `LOCAL_PEERTOKEN` + `Security.framework` before registering.
     if let Some((initial_peer, policy)) = peer_ctx {
-        let raw_fd = stream.as_raw_fd();
-        let _verified = reverify_post_hello_peer(initial_peer, policy, |p| {
-            owo_ctl::verify_client_peer_with_policy(raw_fd, p)
-        })?;
+        let _verified = reverify_post_hello_peer_async(stream, initial_peer, policy).await?;
     }
 
     send_request_expect_ok(
@@ -1018,7 +1011,7 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
     }
 }
 
-async fn connect_verified_async(
+pub(crate) async fn connect_verified_async(
     socket_path: &Path,
     policy: &PeerAuthPolicy,
 ) -> Result<(UnixStream, VerifiedPeer), DaemonError> {
@@ -1065,7 +1058,7 @@ pub async fn connect_and_run_with_shutdown_and_camera(
     config: ReconnectConfig,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), DaemonError> {
-    let policy = default_peer_auth_policy()?;
+    let policy = default_peer_auth_policy_async().await?;
     connect_and_run_with_shutdown_camera_and_policy(
         socket_path,
         service,
@@ -1078,7 +1071,8 @@ pub async fn connect_and_run_with_shutdown_and_camera(
 }
 
 /// Connects outbound-only to `socket_path` using an explicit [`PeerAuthPolicy`], halting
-/// immediately (`DaemonError::SecurityHalted`, zero retry) on any host-security violation.
+/// immediately (`DaemonError::SecurityHalted`, zero retry) on any host-security violation
+/// and exiting cleanly on duplicate registration `CONFLICT`.
 pub async fn connect_and_run_with_shutdown_camera_and_policy(
     socket_path: &Path,
     service: Arc<PrintService>,
@@ -1087,6 +1081,7 @@ pub async fn connect_and_run_with_shutdown_camera_and_policy(
     policy: PeerAuthPolicy,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), DaemonError> {
+    owo_ctl::transport::validate_socket_path(socket_path)?;
     let mut backoff = config.initial_backoff;
 
     loop {
@@ -1139,6 +1134,13 @@ pub async fn connect_and_run_with_shutdown_camera_and_policy(
                     socket_path.display()
                 );
                 return Err(err);
+            }
+            Err(DaemonError::Ctl(ref ctl)) if is_conflict_error(ctl) => {
+                eprintln!(
+                    "owo-printd: duplicate service registration conflict on {}; exiting cleanly ({ctl})",
+                    socket_path.display()
+                );
+                return Ok(());
             }
             outcome => {
                 if handshaken {
