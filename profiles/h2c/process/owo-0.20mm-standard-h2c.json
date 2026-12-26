@@ -5,5 +5,6 @@
   "from": "User",
   "instantiation": "true",
   "compatible_printers": ["OwO H2C 0.4 nozzle", "Bambu Lab H2C 0.4 nozzle"],
-  "print_settings_id": "OwO 0.20mm Standard @H2C"
+  "print_settings_id": "OwO 0.20mm Standard @H2C",
+  "curr_bed_type": "Textured PEI Plate"
 }
