@@ -846,7 +846,8 @@ mod tests {
         // Trailing RTP frame must remain untouched in reader for subsequent streaming.
         wire.extend_from_slice(b"$\x00\x00\x02\xAB\xCD");
 
-        let mut reader = BufReader::new(std::io::Cursor::new(wire));
+        // Small BufReader capacity forces multi-chunk header/payload draining across fill_buf loops.
+        let mut reader = BufReader::with_capacity(16, std::io::Cursor::new(wire));
         let resp = read_rtsp_response(&mut reader, Duration::from_secs(1)).await?;
         assert_eq!(resp.status_code, 200);
         assert_eq!(resp.reason, "OK");
