@@ -444,6 +444,19 @@ pub enum HmsSeverity {
     Unknown,
 }
 
+impl HmsSeverity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fatal => "fatal",
+            Self::Serious => "serious",
+            Self::Common => "common",
+            Self::Info => "info",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Individual Health Management System (HMS) diagnostic alert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HmsAlert {
@@ -512,6 +525,8 @@ pub struct PrinterTelemetry {
     pub aux_fan_percent: Option<u8>,
     pub chamber_fan_percent: Option<u8>,
     pub hms_alerts: Vec<HmsAlert>,
+    #[serde(default)]
+    pub print_error: Option<u64>,
     #[serde(default)]
     pub filament_runout: bool,
     #[serde(default)]

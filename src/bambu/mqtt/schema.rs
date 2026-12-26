@@ -240,6 +240,7 @@ fn has_telemetry_keys(print_obj: &Map<String, Value>) -> bool {
         "big_fan1_speed",
         "big_fan2_speed",
         "hms",
+        "print_error",
         "filament_runout",
         "spaghetti_detected",
         "wifi_signal",
@@ -369,6 +370,12 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
             .vt_tray
             .get_or_insert_with(|| empty_tray(EXTERNAL_SPOOL_TRAY_ID));
         merge_tray_in_place(tray, vt_obj);
+    }
+
+    if let Some(err_val) = print.get("print_error")
+        && let Some(code) = parse_print_error_code(err_val)
+    {
+        state.print_error = (code != 0).then_some(code);
     }
 
     let prev_hms_runout = hms_indicates_filament_runout(&state.hms_alerts);
@@ -896,6 +903,33 @@ fn parse_string_or_num(val: &Value) -> Option<String> {
     }
 }
 
+fn parse_print_error_code(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    let raw = val.as_str()?.trim();
+    if raw.is_empty() {
+        return Some(0);
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if raw.contains('-') {
+        let compact: String = raw.chars().filter(|&c| c != '-').collect();
+        if !compact.is_empty() && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u64::from_str_radix(&compact, 16).ok();
+        }
+        return None;
+    }
+    let has_hex_alpha = raw.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
+    let is_padded_hex = raw.len() > 1 && raw.starts_with('0');
+    if has_hex_alpha || is_padded_hex {
+        u64::from_str_radix(raw, 16).ok()
+    } else {
+        raw.parse::<u64>().ok()
+    }
+}
+
 fn parse_uint<T>(val: &Value) -> Option<T>
 where
     T: TryFrom<u64> + FromStr,
@@ -1006,6 +1040,68 @@ mod tests {
             apply_report_patch(Some(&t2), acs),
             Err(PrintError::DeveloperModeRequired(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_print_error_numeric_hex_deltas_and_clears_on_zero() -> Result<(), PrintError> {
+        // 1. Numeric decimal encoding of 0x05008051 (build-plate mismatch) with HMS alert.
+        let initial = br#"{
+            "print": {
+                "command": "push_status",
+                "gcode_state": "PAUSE",
+                "print_error": 83918929,
+                "hms": [{ "attr": 83886080, "code": 65537, "msg": "Build plate mismatch" }]
+            }
+        }"#;
+        let ReportOutcome::TelemetryUpdated(t1) = apply_report_patch(None, initial)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t1.print_error, Some(0x0500_8051));
+        assert_eq!(t1.hms_alerts.len(), 1);
+        assert_eq!(t1.hms_alerts[0].severity, HmsSeverity::Fatal);
+
+        // 2. Sparse delta omitting print_error preserves prior value.
+        let delta = br#"{"print":{"command":"push_status","mc_percent":12}}"#;
+        let ReportOutcome::TelemetryUpdated(t2) = apply_report_patch(Some(&t1), delta)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t2.print_error, Some(0x0500_8051));
+        assert_eq!(t2.print_percent, Some(12));
+
+        // 3. Explicit print_error: 0 clears prior error.
+        let cleared = br#"{"print":{"print_error":0}}"#;
+        let ReportOutcome::TelemetryUpdated(t3) = apply_report_patch(Some(&t2), cleared)? else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t3.print_error, None);
+
+        // 4. String encodings: 0-padded hex, 0x-prefixed hex, hyphenated hex, decimal string, and clear.
+        for (raw, expected) in [
+            (r#"{"print":{"print_error":"05008051"}}"#, Some(0x0500_8051)),
+            (r#"{"print":{"print_error":"0x05008051"}}"#, Some(0x0500_8051)),
+            (r#"{"print":{"print_error":"0500-8051"}}"#, Some(0x0500_8051)),
+            (r#"{"print":{"print_error":"83918929"}}"#, Some(0x0500_8051)),
+            (r#"{"print":{"print_error":"0300800F"}}"#, Some(0x0300_800F)),
+            (r#"{"print":{"print_error":"00000000"}}"#, None),
+            (r#"{"print":{"print_error":"0"}}"#, None),
+        ] {
+            let ReportOutcome::TelemetryUpdated(t) = apply_report_patch(Some(&t1), raw.as_bytes())?
+            else {
+                return Err(PrintError::ProtocolError(format!(
+                    "expected TelemetryUpdated for {raw}"
+                )));
+            };
+            assert_eq!(t.print_error, expected, "mismatch for {raw}");
+        }
+
+        // 5. Invalid print_error value does not clobber existing state.
+        let malformed = br#"{"print":{"print_error":"not-a-code"}}"#;
+        let ReportOutcome::TelemetryUpdated(t_keep) = apply_report_patch(Some(&t1), malformed)?
+        else {
+            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
+        };
+        assert_eq!(t_keep.print_error, Some(0x0500_8051));
         Ok(())
     }
 }

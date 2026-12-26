@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
+use crate::bambu::mqtt::schema::format_hms_code;
 use crate::core::backend::PrinterBackend;
 use crate::core::domain::{
     AmsMapping, AmsSlotRef, LightMode, PrinterCommand, PrinterModel, PrinterTelemetry,
@@ -43,6 +44,12 @@ pub const PRINT_STATUS_STATE_KEY: &str = "print.status";
 
 /// Maximum serialized JSON byte size for `print.status` (`4 KiB`, matching `owo-ctl` / `owo-mux`).
 pub const PRINT_STATE_MAX_BYTES: usize = owo_ctl::MAX_STATE_PAYLOAD_BYTES;
+
+/// Maximum HMS alert entries serialized into `print.status` / `get_status` payloads.
+const MAX_STATUS_HMS_ALERTS: usize = 8;
+
+/// Maximum characters preserved per HMS alert message in status payloads.
+const MAX_STATUS_HMS_MESSAGE_CHARS: usize = 128;
 
 /// Canonical list of all 13 lean OwO Print v2 ability command names.
 pub const PRINT_TOOL_NAMES: [&str; 13] = [
@@ -397,11 +404,75 @@ pub fn build_print_view_state_payload(
     }
     map.insert("ams".to_owned(), Value::Array(ams_slots));
 
-    // Enforce the <= 4_096 B StateTable cap defensively.
-    if serde_json::to_vec(&map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES) {
-        map.insert("ams".to_owned(), Value::Array(Vec::new()));
+    if let Some(code) = t.print_error.filter(|&c| c != 0) {
+        map.insert(
+            "print_error".to_owned(),
+            Value::String(format_print_error_hex(code)),
+        );
+    }
+
+    if !t.hms_alerts.is_empty() {
+        let alerts: Vec<Value> = t
+            .hms_alerts
+            .iter()
+            .take(MAX_STATUS_HMS_ALERTS)
+            .map(|alert| {
+                let mut obj = Map::new();
+                obj.insert(
+                    "code".to_owned(),
+                    Value::String(format_hms_code(alert.attr, alert.code)),
+                );
+                obj.insert(
+                    "severity".to_owned(),
+                    Value::String(alert.severity.as_str().to_owned()),
+                );
+                if let Some(msg) = alert.message.as_deref() {
+                    let trimmed = msg.trim();
+                    if !trimmed.is_empty() {
+                        let capped: String = trimmed
+                            .chars()
+                            .take(MAX_STATUS_HMS_MESSAGE_CHARS)
+                            .collect();
+                        obj.insert("message".to_owned(), Value::String(capped));
+                    }
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        map.insert("hms_alerts".to_owned(), Value::Array(alerts));
+    }
+
+    // Enforce the <= 4_096 B StateTable cap defensively: trim hms_alerts before dropping ams.
+    while serde_json::to_vec(&map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES) {
+        let shrunk = match map.get_mut("hms_alerts").and_then(Value::as_array_mut) {
+            Some(alerts) if !alerts.is_empty() => {
+                alerts.pop();
+                true
+            }
+            _ => false,
+        };
+        if !shrunk {
+            map.remove("hms_alerts");
+            map.insert("ams".to_owned(), Value::Array(Vec::new()));
+            break;
+        }
+    }
+    if map
+        .get("hms_alerts")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        map.remove("hms_alerts");
     }
     map
+}
+
+fn format_print_error_hex(code: u64) -> String {
+    if code <= u64::from(u32::MAX) {
+        format!("{code:08X}")
+    } else {
+        format!("{code:016X}")
+    }
 }
 
 fn normalize_hex_color(raw: &str) -> String {
@@ -1637,6 +1708,176 @@ mod tests {
         assert_eq!(payload.get("state"), Some(&json!("printing")));
         assert_eq!(payload.get("progress_pct"), Some(&json!(42)));
         assert_eq!(payload.get("active_job"), Some(&json!("3DBenchy.gcode.3mf")));
+        assert!(payload.get("print_error").is_none());
+        assert!(payload.get("hms_alerts").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn print_view_state_surfaces_hms_alerts_within_budget() -> Result<(), serde_json::Error> {
+        use crate::core::domain::{HmsAlert, HmsSeverity};
+
+        let telemetry = PrinterTelemetry {
+            gcode_state: GcodeState::Pause,
+            print_error: Some(0x0500_8051),
+            hms_alerts: vec![HmsAlert {
+                attr: 0x0500_8051,
+                code: 0x0001_0001,
+                severity: HmsSeverity::Fatal,
+                message: Some("Build plate mismatch".to_owned()),
+            }],
+            ..PrinterTelemetry::default()
+        };
+
+        let payload = build_print_view_state_payload("h2c-lab", "Bambu H2C", Some(&telemetry));
+        assert!(serde_json::to_vec(&payload)?.len() <= PRINT_STATE_MAX_BYTES);
+        assert_eq!(payload.get("print_error"), Some(&json!("05008051")));
+        assert_eq!(
+            payload.get("hms_alerts"),
+            Some(&json!([{
+                "code": "0500-8051-0001-0001",
+                "severity": "fatal",
+                "message": "Build plate mismatch",
+            }]))
+        );
+
+        // Zero print_error is never surfaced even if explicitly constructed.
+        let zero_err = PrinterTelemetry {
+            gcode_state: GcodeState::Idle,
+            print_error: Some(0),
+            ..PrinterTelemetry::default()
+        };
+        let clean = build_print_view_state_payload("h2c-lab", "Bambu H2C", Some(&zero_err));
+        assert!(clean.get("print_error").is_none());
+        assert!(clean.get("hms_alerts").is_none());
+
+        // Oversized multi-byte UTF-8 HMS alerts + 16 AMS slots stay strictly <= 4_096 B
+        // while preserving print_error.
+        let verbose_msg = "🔥".repeat(200);
+        let heavy = PrinterTelemetry {
+            gcode_state: GcodeState::Pause,
+            print_error: Some(0x0500_8051),
+            ams_units: (0u8..4)
+                .map(|unit_id| AmsUnit {
+                    id: unit_id,
+                    humidity_level: Some(2),
+                    temp_c: Some(25.0),
+                    trays: (0u8..4)
+                        .map(|tray_id| FilamentTray {
+                            id: tray_id,
+                            material: Some("PLA-CF".to_owned()),
+                            color_rgba: Some("00AE42FF".to_owned()),
+                            remain_percent: Some(90),
+                            nozzle_temp_min_c: Some(190),
+                            nozzle_temp_max_c: Some(230),
+                            bed_temp_c: Some(60),
+                            tag_uid: None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            hms_alerts: (0u64..20)
+                .map(|i| HmsAlert {
+                    attr: 0x0500_8051,
+                    code: 0x0001_0000 + i,
+                    severity: HmsSeverity::Serious,
+                    message: Some(verbose_msg.clone()),
+                })
+                .collect(),
+            ..PrinterTelemetry::default()
+        };
+        let bounded = build_print_view_state_payload("h2c-lab", "Bambu H2C", Some(&heavy));
+        let bounded_len = serde_json::to_vec(&bounded)?.len();
+        assert!(
+            bounded_len <= PRINT_STATE_MAX_BYTES,
+            "bounded payload {bounded_len} exceeded {PRINT_STATE_MAX_BYTES}"
+        );
+        assert_eq!(bounded.get("print_error"), Some(&json!("05008051")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_status_surfaces_mqtt_parsed_print_error_and_hms_alerts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::bambu::mqtt::schema::{ReportOutcome, apply_report_patch};
+        use crate::core::backend::{CameraFrameStream, ProgressCallback};
+        use crate::core::domain::{PrinterCommand, UploadTarget, UploadedProjectFile};
+        use crate::core::error::PrintError;
+        use async_trait::async_trait;
+        use tokio::sync::watch;
+
+        struct TelemetryStubBackend {
+            tx: watch::Sender<Option<PrinterTelemetry>>,
+        }
+
+        #[async_trait]
+        impl PrinterBackend for TelemetryStubBackend {
+            async fn connect(&self) -> Result<(), PrintError> {
+                Ok(())
+            }
+            async fn disconnect(&self) -> Result<(), PrintError> {
+                Ok(())
+            }
+            fn telemetry_receiver(&self) -> watch::Receiver<Option<PrinterTelemetry>> {
+                self.tx.subscribe()
+            }
+            async fn send_command(&self, _cmd: PrinterCommand) -> Result<(), PrintError> {
+                Ok(())
+            }
+            async fn upload_3mf(
+                &self,
+                _file: File,
+                _target: UploadTarget,
+                _plate_index: u32,
+                _on_progress: ProgressCallback,
+            ) -> Result<UploadedProjectFile, PrintError> {
+                Err(PrintError::NotImplemented("stub".to_owned()))
+            }
+            async fn start_camera_stream(&self) -> Result<CameraFrameStream, PrintError> {
+                Err(PrintError::NotImplemented("stub".to_owned()))
+            }
+            async fn list_files(&self) -> Result<Vec<String>, PrintError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let report = br#"{
+            "print": {
+                "command": "push_status",
+                "gcode_state": "PAUSE",
+                "print_error": 83918929,
+                "hms": [{ "attr": 83886080, "code": 131073, "msg": "Build plate localization marker not detected" }]
+            }
+        }"#;
+        let ReportOutcome::TelemetryUpdated(telemetry) = apply_report_patch(None, report)? else {
+            return Err("expected TelemetryUpdated".into());
+        };
+        let (tx, _rx) = watch::channel(Some(*telemetry));
+
+        let dir = std::env::temp_dir().join(format!("owo-svc-hms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let models = ModelLibrary::open(dir.clone())?;
+        let mut svc = PrintService::new(models);
+        svc.register_printer(PrinterEntry {
+            id: "h2c-desk".to_owned(),
+            name: "Studio H2C".to_owned(),
+            model: "bambu-h2c".to_owned(),
+            backend: Arc::new(TelemetryStubBackend { tx }),
+        });
+
+        let status = svc.handle_call("get_status", &Map::new()).await?;
+        assert_eq!(status.get("state"), Some(&json!("paused")));
+        assert_eq!(status.get("print_error"), Some(&json!("05008051")));
+        assert_eq!(
+            status.get("hms_alerts"),
+            Some(&json!([{
+                "code": "0500-0000-0002-0001",
+                "severity": "serious",
+                "message": "Build plate localization marker not detected",
+            }]))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
