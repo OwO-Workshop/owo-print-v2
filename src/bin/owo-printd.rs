@@ -8,7 +8,6 @@
 //!   and auto-discovered `OrcaSlicer`/`BambuStudio` CLI into `PrintService`.
 //! - Connects outbound-only to `owod.sock` over `AF_UNIX`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -1082,51 +1081,25 @@ fn ordered_printers(config: &FleetConfig) -> Vec<&PrinterProfile> {
     ordered
 }
 
-struct FleetCameraStreamProvider {
-    backends: BTreeMap<String, Arc<BambuLanBackend>>,
-    default_printer_id: Option<String>,
-}
+/// Resolves inbound `stream.open` camera handoffs against backends ordered with
+/// `default_printer` first (via [`ordered_printers`]).
+struct FleetCameraStreamProvider(Vec<(String, Arc<BambuLanBackend>)>);
 
 impl FleetCameraStreamProvider {
-    fn new(
-        backends: impl IntoIterator<Item = (String, Arc<BambuLanBackend>)>,
-        default_printer_id: Option<String>,
-    ) -> Self {
-        let mut map = BTreeMap::new();
-        let mut first_id: Option<String> = None;
-        for (id, backend) in backends {
-            if first_id.is_none() {
-                first_id = Some(id.clone());
-            }
-            map.insert(id, backend);
-        }
-        let resolved_default = default_printer_id
-            .filter(|id| map.contains_key(id))
-            .or(first_id);
-        Self {
-            backends: map,
-            default_printer_id: resolved_default,
-        }
-    }
-
-    fn resolve_backend(
-        &self,
-        printer_id: Option<&str>,
-    ) -> Result<(&str, &Arc<BambuLanBackend>), PrintError> {
+    fn resolve_backend(&self, printer_id: Option<&str>) -> Result<&BambuLanBackend, PrintError> {
         if let Some(requested) = printer_id.map(str::trim).filter(|id| !id.is_empty()) {
             return self
-                .backends
-                .get_key_value(requested)
-                .map(|(id, backend)| (id.as_str(), backend))
+                .0
+                .iter()
+                .find(|(id, _)| id == requested)
+                .map(|(_, backend)| backend.as_ref())
                 .ok_or_else(|| {
                     PrintError::ConfigError(format!("unknown printer_id '{requested}'"))
                 });
         }
-        self.default_printer_id
-            .as_deref()
-            .and_then(|id| self.backends.get_key_value(id))
-            .or_else(|| self.backends.iter().next())
-            .map(|(id, backend)| (id.as_str(), backend))
+        self.0
+            .first()
+            .map(|(_, backend)| backend.as_ref())
             .ok_or_else(|| PrintError::ConfigError("no printers configured".to_owned()))
     }
 }
@@ -1137,8 +1110,7 @@ impl CameraStreamProvider for FleetCameraStreamProvider {
         &self,
         printer_id: Option<&str>,
     ) -> Result<CameraFrameStream, PrintError> {
-        let (_, backend) = self.resolve_backend(printer_id)?;
-        backend.start_camera_stream().await
+        self.resolve_backend(printer_id)?.start_camera_stream().await
     }
 
     async fn start_camera_stream_to_shm(
@@ -1146,8 +1118,9 @@ impl CameraStreamProvider for FleetCameraStreamProvider {
         printer_id: Option<&str>,
         writer: Arc<ShmCameraWriter>,
     ) -> Result<CameraFrameStream, PrintError> {
-        let (_, backend) = self.resolve_backend(printer_id)?;
-        backend.start_camera_stream_to_shm(writer).await
+        self.resolve_backend(printer_id)?
+            .start_camera_stream_to_shm(writer)
+            .await
     }
 }
 
@@ -1449,11 +1422,11 @@ fn main() -> ExitCode {
         }
     }
 
-    let camera_provider: Arc<dyn CameraStreamProvider> = Arc::new(FleetCameraStreamProvider::new(
+    let camera_provider: Arc<dyn CameraStreamProvider> = Arc::new(FleetCameraStreamProvider(
         configured_backends
             .iter()
-            .map(|(id, _, backend)| (id.clone(), Arc::clone(backend))),
-        config.default_printer.as_ref().map(ToString::to_string),
+            .map(|(id, _, backend)| (id.clone(), Arc::clone(backend)))
+            .collect(),
     ));
 
     let service = Arc::new(service);
@@ -1746,21 +1719,15 @@ backend = "bambu-lan"
             backends.push((profile.id.to_string(), backend));
         }
 
-        // 1. Explicit default_printer takes precedence over alphabetical order.
-        let provider = FleetCameraStreamProvider::new(
-            backends.clone(),
-            fleet.default_printer.as_ref().map(ToString::to_string),
-        );
-        let (resolved_default_id, resolved_default_backend) = provider.resolve_backend(None)?;
-        assert_eq!(resolved_default_id, "zeta");
+        // 1. Explicit default_printer ordered first takes precedence over alphabetical order.
+        let provider = FleetCameraStreamProvider(backends);
+        let resolved_default_backend = provider.resolve_backend(None)?;
         assert!(format!("{resolved_default_backend:?}").contains("192.168.1.52"));
 
-        let (resolved_blank_id, _) = provider.resolve_backend(Some("   "))?;
-        assert_eq!(resolved_blank_id, "zeta");
+        let resolved_blank_backend = provider.resolve_backend(Some("   "))?;
+        assert!(format!("{resolved_blank_backend:?}").contains("192.168.1.52"));
 
-        let (resolved_alpha_id, resolved_alpha_backend) =
-            provider.resolve_backend(Some("alpha"))?;
-        assert_eq!(resolved_alpha_id, "alpha");
+        let resolved_alpha_backend = provider.resolve_backend(Some("alpha"))?;
         assert!(format!("{resolved_alpha_backend:?}").contains("192.168.1.51"));
 
         assert!(matches!(
@@ -1768,10 +1735,35 @@ backend = "bambu-lan"
             Err(PrintError::ConfigError(_))
         ));
 
-        // 2. Without default_printer, None resolves to the first registered printer.
-        let fallback_provider = FleetCameraStreamProvider::new(backends, None);
-        let (fallback_id, _) = fallback_provider.resolve_backend(None)?;
-        assert_eq!(fallback_id, "zeta");
+        // 2. Without default_printer, None resolves to the first ordered printer ("alpha").
+        let no_default_fleet = FleetConfig::from_toml(
+            r#"
+schema_version = 1
+
+[printers.alpha]
+lan_ip = "192.168.1.51"
+serial = "01P00A450100001"
+model = "bambu-h2c"
+backend = "bambu-lan"
+
+[printers.zeta]
+lan_ip = "192.168.1.52"
+serial = "01P00A450100002"
+model = "bambu-h2c"
+backend = "bambu-lan"
+"#,
+        )?;
+        let no_default_backends = ordered_printers(&no_default_fleet)
+            .into_iter()
+            .map(|p| {
+                Ok::<_, PrintError>((
+                    p.id.to_string(),
+                    Arc::new(BambuLanBackend::from_profile(p, Arc::clone(&store))?),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fallback_provider = FleetCameraStreamProvider(no_default_backends);
+        assert!(format!("{:?}", fallback_provider.resolve_backend(None)?).contains("192.168.1.51"));
 
         // 3. CameraStreamProvider trait methods fail closed on unknown ID and empty fleet.
         let dir = temp_dir("cam-provider")?;
@@ -1789,7 +1781,7 @@ backend = "bambu-lan"
         ));
 
         let empty_provider: Arc<dyn CameraStreamProvider> =
-            Arc::new(FleetCameraStreamProvider::new(Vec::new(), None));
+            Arc::new(FleetCameraStreamProvider(Vec::new()));
         assert!(matches!(
             empty_provider.start_camera_stream(None).await,
             Err(PrintError::ConfigError(_))

@@ -2,6 +2,7 @@
 
 //! Pure Bambu Lab MQTT report parser, sparse delta merger, and ACS rejection detector.
 
+use std::num::NonZeroU64;
 use std::str::FromStr;
 
 use serde_json::{Map, Value};
@@ -373,9 +374,9 @@ fn merge_print_telemetry(state: &mut PrinterTelemetry, print: &Map<String, Value
     }
 
     if let Some(err_val) = print.get("print_error")
-        && let Some(code) = parse_print_error_code(err_val)
+        && let Some(parsed) = parse_print_error_code(err_val)
     {
-        state.print_error = (code != 0).then_some(code);
+        state.print_error = parsed;
     }
 
     let prev_hms_runout = hms_indicates_filament_runout(&state.hms_alerts);
@@ -903,30 +904,44 @@ fn parse_string_or_num(val: &Value) -> Option<String> {
     }
 }
 
-fn parse_print_error_code(val: &Value) -> Option<u64> {
+/// Parses a Bambu MQTT `print_error` value.
+/// Returns `None` when malformed (preserve prior state), `Some(None)` when explicitly cleared
+/// (`0`, `"0"`, `"00000000"`, `""`), and `Some(Some(code))` for an active non-zero error code.
+fn parse_print_error_code(val: &Value) -> Option<Option<NonZeroU64>> {
     if let Some(n) = val.as_u64() {
-        return Some(n);
+        return Some(NonZeroU64::new(n));
     }
     let raw = val.as_str()?.trim();
     if raw.is_empty() {
-        return Some(0);
+        return Some(None);
     }
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).ok();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok().map(NonZeroU64::new);
     }
     if raw.contains('-') {
-        let compact: String = raw.chars().filter(|&c| c != '-').collect();
-        if !compact.is_empty() && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return u64::from_str_radix(&compact, 16).ok();
+        let valid_segments = raw
+            .split('-')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !valid_segments {
+            return None;
         }
-        return None;
+        let compact: String = raw.split('-').collect();
+        return u64::from_str_radix(&compact, 16).ok().map(NonZeroU64::new);
     }
     let has_hex_alpha = raw.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
     let is_padded_hex = raw.len() > 1 && raw.starts_with('0');
     if has_hex_alpha || is_padded_hex {
-        u64::from_str_radix(raw, 16).ok()
+        if !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(raw, 16).ok().map(NonZeroU64::new)
+    } else if raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse::<u64>().ok().map(NonZeroU64::new)
     } else {
-        raw.parse::<u64>().ok()
+        None
     }
 }
 
@@ -1057,7 +1072,7 @@ mod tests {
         let ReportOutcome::TelemetryUpdated(t1) = apply_report_patch(None, initial)? else {
             return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
         };
-        assert_eq!(t1.print_error, Some(0x0500_8051));
+        assert_eq!(t1.print_error, NonZeroU64::new(0x0500_8051));
         assert_eq!(t1.hms_alerts.len(), 1);
         assert_eq!(t1.hms_alerts[0].severity, HmsSeverity::Fatal);
 
@@ -1066,7 +1081,7 @@ mod tests {
         let ReportOutcome::TelemetryUpdated(t2) = apply_report_patch(Some(&t1), delta)? else {
             return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
         };
-        assert_eq!(t2.print_error, Some(0x0500_8051));
+        assert_eq!(t2.print_error, NonZeroU64::new(0x0500_8051));
         assert_eq!(t2.print_percent, Some(12));
 
         // 3. Explicit print_error: 0 clears prior error.
@@ -1078,13 +1093,14 @@ mod tests {
 
         // 4. String encodings: 0-padded hex, 0x-prefixed hex, hyphenated hex, decimal string, and clear.
         for (raw, expected) in [
-            (r#"{"print":{"print_error":"05008051"}}"#, Some(0x0500_8051)),
-            (r#"{"print":{"print_error":"0x05008051"}}"#, Some(0x0500_8051)),
-            (r#"{"print":{"print_error":"0500-8051"}}"#, Some(0x0500_8051)),
-            (r#"{"print":{"print_error":"83918929"}}"#, Some(0x0500_8051)),
-            (r#"{"print":{"print_error":"0300800F"}}"#, Some(0x0300_800F)),
+            (r#"{"print":{"print_error":"05008051"}}"#, NonZeroU64::new(0x0500_8051)),
+            (r#"{"print":{"print_error":"0x05008051"}}"#, NonZeroU64::new(0x0500_8051)),
+            (r#"{"print":{"print_error":"0500-8051"}}"#, NonZeroU64::new(0x0500_8051)),
+            (r#"{"print":{"print_error":"83918929"}}"#, NonZeroU64::new(0x0500_8051)),
+            (r#"{"print":{"print_error":"0300800F"}}"#, NonZeroU64::new(0x0300_800F)),
             (r#"{"print":{"print_error":"00000000"}}"#, None),
             (r#"{"print":{"print_error":"0"}}"#, None),
+            (r#"{"print":{"print_error":""}}"#, None),
         ] {
             let ReportOutcome::TelemetryUpdated(t) = apply_report_patch(Some(&t1), raw.as_bytes())?
             else {
@@ -1095,13 +1111,30 @@ mod tests {
             assert_eq!(t.print_error, expected, "mismatch for {raw}");
         }
 
-        // 5. Invalid print_error value does not clobber existing state.
-        let malformed = br#"{"print":{"print_error":"not-a-code"}}"#;
-        let ReportOutcome::TelemetryUpdated(t_keep) = apply_report_patch(Some(&t1), malformed)?
-        else {
-            return Err(PrintError::ProtocolError("expected TelemetryUpdated".to_owned()));
-        };
-        assert_eq!(t_keep.print_error, Some(0x0500_8051));
+        // 5. Negative, signed, and malformed print_error values do not clobber existing state.
+        for malformed in [
+            r#"{"print":{"print_error":-1}}"#,
+            r#"{"print":{"print_error":"-1"}}"#,
+            r#"{"print":{"print_error":"-0"}}"#,
+            r#"{"print":{"print_error":"+1"}}"#,
+            r#"{"print":{"print_error":"0x+1"}}"#,
+            r#"{"print":{"print_error":"0500--8051"}}"#,
+            r#"{"print":{"print_error":"0500-8051-"}}"#,
+            r#"{"print":{"print_error":"not-a-code"}}"#,
+        ] {
+            let ReportOutcome::TelemetryUpdated(t_keep) =
+                apply_report_patch(Some(&t1), malformed.as_bytes())?
+            else {
+                return Err(PrintError::ProtocolError(format!(
+                    "expected TelemetryUpdated for {malformed}"
+                )));
+            };
+            assert_eq!(
+                t_keep.print_error,
+                NonZeroU64::new(0x0500_8051),
+                "malformed input must preserve prior print_error: {malformed}"
+            );
+        }
         Ok(())
     }
 }

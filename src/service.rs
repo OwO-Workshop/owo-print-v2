@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
+use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -45,10 +46,12 @@ pub const PRINT_STATUS_STATE_KEY: &str = "print.status";
 /// Maximum serialized JSON byte size for `print.status` (`4 KiB`, matching `owo-ctl` / `owo-mux`).
 pub const PRINT_STATE_MAX_BYTES: usize = owo_ctl::MAX_STATE_PAYLOAD_BYTES;
 
-/// Maximum HMS alert entries serialized into `print.status` / `get_status` payloads.
+/// Maximum HMS alert entries serialized into `print.status` / `get_status` payloads
+/// so alerts plus up to 16 AMS slots fit comfortably within `PRINT_STATE_MAX_BYTES` (`4_096` B).
 const MAX_STATUS_HMS_ALERTS: usize = 8;
 
-/// Maximum characters preserved per HMS alert message in status payloads.
+/// Maximum characters preserved per HMS alert message in status payloads
+/// (8 alerts * ~128 ASCII chars stays well below `PRINT_STATE_MAX_BYTES`).
 const MAX_STATUS_HMS_MESSAGE_CHARS: usize = 128;
 
 /// Canonical list of all 13 lean OwO Print v2 ability command names.
@@ -404,7 +407,7 @@ pub fn build_print_view_state_payload(
     }
     map.insert("ams".to_owned(), Value::Array(ams_slots));
 
-    if let Some(code) = t.print_error.filter(|&c| c != 0) {
+    if let Some(code) = t.print_error {
         map.insert(
             "print_error".to_owned(),
             Value::String(format_print_error_hex(code)),
@@ -444,34 +447,25 @@ pub fn build_print_view_state_payload(
 
     // Enforce the <= 4_096 B StateTable cap defensively: trim hms_alerts before dropping ams.
     while serde_json::to_vec(&map).map_or(true, |v| v.len() > PRINT_STATE_MAX_BYTES) {
-        let shrunk = match map.get_mut("hms_alerts").and_then(Value::as_array_mut) {
-            Some(alerts) if !alerts.is_empty() => {
-                alerts.pop();
-                true
+        if let Some(alerts) = map.get_mut("hms_alerts").and_then(Value::as_array_mut) {
+            alerts.pop();
+            if alerts.is_empty() {
+                map.remove("hms_alerts");
             }
-            _ => false,
-        };
-        if !shrunk {
-            map.remove("hms_alerts");
+        } else {
             map.insert("ams".to_owned(), Value::Array(Vec::new()));
             break;
         }
     }
-    if map
-        .get("hms_alerts")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty)
-    {
-        map.remove("hms_alerts");
-    }
     map
 }
 
-fn format_print_error_hex(code: u64) -> String {
-    if code <= u64::from(u32::MAX) {
-        format!("{code:08X}")
+fn format_print_error_hex(code: NonZeroU64) -> String {
+    let raw = code.get();
+    if raw <= u64::from(u32::MAX) {
+        format!("{raw:08X}")
     } else {
-        format!("{code:016X}")
+        format!("{raw:016X}")
     }
 }
 
@@ -1719,7 +1713,7 @@ mod tests {
 
         let telemetry = PrinterTelemetry {
             gcode_state: GcodeState::Pause,
-            print_error: Some(0x0500_8051),
+            print_error: NonZeroU64::new(0x0500_8051),
             hms_alerts: vec![HmsAlert {
                 attr: 0x0500_8051,
                 code: 0x0001_0001,
@@ -1741,13 +1735,13 @@ mod tests {
             }]))
         );
 
-        // Zero print_error is never surfaced even if explicitly constructed.
-        let zero_err = PrinterTelemetry {
+        // Absent print_error and empty hms_alerts omit both keys cleanly.
+        let clean_telemetry = PrinterTelemetry {
             gcode_state: GcodeState::Idle,
-            print_error: Some(0),
+            print_error: NonZeroU64::new(0),
             ..PrinterTelemetry::default()
         };
-        let clean = build_print_view_state_payload("h2c-lab", "Bambu H2C", Some(&zero_err));
+        let clean = build_print_view_state_payload("h2c-lab", "Bambu H2C", Some(&clean_telemetry));
         assert!(clean.get("print_error").is_none());
         assert!(clean.get("hms_alerts").is_none());
 
@@ -1756,7 +1750,7 @@ mod tests {
         let verbose_msg = "🔥".repeat(200);
         let heavy = PrinterTelemetry {
             gcode_state: GcodeState::Pause,
-            print_error: Some(0x0500_8051),
+            print_error: NonZeroU64::new(0x0500_8051),
             ams_units: (0u8..4)
                 .map(|unit_id| AmsUnit {
                     id: unit_id,
@@ -1854,9 +1848,18 @@ mod tests {
         };
         let (tx, _rx) = watch::channel(Some(*telemetry));
 
-        let dir = std::env::temp_dir().join(format!("owo-svc-hms-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let models = ModelLibrary::open(dir.clone())?;
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("owo-svc-hms-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&dir.0);
+        let models = ModelLibrary::open(dir.0.clone())?;
         let mut svc = PrintService::new(models);
         svc.register_printer(PrinterEntry {
             id: "h2c-desk".to_owned(),
@@ -1876,8 +1879,6 @@ mod tests {
                 "message": "Build plate localization marker not detected",
             }]))
         );
-
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

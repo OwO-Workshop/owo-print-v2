@@ -2,6 +2,7 @@
 
 //! Pure-Rust domain types for 3D printers, telemetry, Vortek/AMS state, commands, and camera frames.
 
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -526,7 +527,7 @@ pub struct PrinterTelemetry {
     pub chamber_fan_percent: Option<u8>,
     pub hms_alerts: Vec<HmsAlert>,
     #[serde(default)]
-    pub print_error: Option<u64>,
+    pub print_error: Option<NonZeroU64>,
     #[serde(default)]
     pub filament_runout: bool,
     #[serde(default)]
