@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout};
@@ -46,6 +46,8 @@ const RTSP_MAX_LINE_BYTES: usize = 4096;
 const RTSP_MAX_HEADER_LINES: usize = 64;
 const RTSP_MAX_BODY_BYTES: usize = 64 * 1024;
 const RTSP_MAX_SKIPPED_TEXT_LINES: usize = 64;
+const RTSP_MAX_PRE_RESPONSE_INTERLEAVED_FRAMES: usize = 64;
+const RTSP_MAX_PRE_RESPONSE_CRLF_BYTES: usize = 64;
 const DEFAULT_RTP_INTERLEAVED_CHANNEL: u8 = 0;
 
 /// Parsed RTSP `Session` header (`Session: <id>;timeout=<secs>`).
@@ -454,10 +456,86 @@ pub(super) async fn send_rtsp_request(
     read_rtsp_response(reader, io_timeout).await
 }
 
+/// Skips RFC 2326 §10.12 TCP-interleaved `$` binary frames (such as LIVE555 RTCP packets emitted
+/// before `PLAY`'s `RTSP/1.0 200 OK`) and bounded leading `\r`/`\n` bytes before reading an RTSP
+/// control status line.
+async fn skip_pre_response_interleaved_frames<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    io_timeout: Duration,
+) -> Result<(), PrintError> {
+    timeout(io_timeout, async {
+        let mut skipped_frames = 0usize;
+        let mut skipped_crlf_bytes = 0usize;
+
+        loop {
+            let buf = reader.fill_buf().await.map_err(|err| {
+                PrintError::ProtocolError(format!("RTSPS control read failed: {err}"))
+            })?;
+            if buf.is_empty() {
+                return Err(PrintError::ProtocolError(
+                    "RTSPS connection closed unexpectedly".to_owned(),
+                ));
+            }
+
+            let first = buf[0];
+            if first == b'$' {
+                if skipped_frames >= RTSP_MAX_PRE_RESPONSE_INTERLEAVED_FRAMES {
+                    return Err(PrintError::ProtocolError(format!(
+                        "RTSPS server exceeded maximum pre-response interleaved frames ({RTSP_MAX_PRE_RESPONSE_INTERLEAVED_FRAMES})"
+                    )));
+                }
+                let mut header = [0u8; 4];
+                reader.read_exact(&mut header).await.map_err(|err| {
+                    PrintError::ProtocolError(format!(
+                        "truncated RTSPS pre-response interleaved header: {err}"
+                    ))
+                })?;
+                let mut remaining = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                while remaining > 0 {
+                    let chunk = reader.fill_buf().await.map_err(|err| {
+                        PrintError::ProtocolError(format!(
+                            "truncated RTSPS pre-response interleaved payload: {err}"
+                        ))
+                    })?;
+                    if chunk.is_empty() {
+                        return Err(PrintError::ProtocolError(
+                            "truncated RTSPS pre-response interleaved payload: unexpected EOF"
+                                .to_owned(),
+                        ));
+                    }
+                    let take = chunk.len().min(remaining);
+                    reader.consume(take);
+                    remaining -= take;
+                }
+                skipped_frames += 1;
+            } else if matches!(first, b'\r' | b'\n') {
+                let crlf_len = buf
+                    .iter()
+                    .take_while(|&&b| matches!(b, b'\r' | b'\n'))
+                    .count();
+                let allowed = RTSP_MAX_PRE_RESPONSE_CRLF_BYTES.saturating_sub(skipped_crlf_bytes);
+                if allowed == 0 {
+                    return Err(PrintError::ProtocolError(format!(
+                        "RTSPS server exceeded maximum pre-response blank bytes ({RTSP_MAX_PRE_RESPONSE_CRLF_BYTES})"
+                    )));
+                }
+                let to_consume = crlf_len.min(allowed);
+                reader.consume(to_consume);
+                skipped_crlf_bytes += to_consume;
+            } else {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| PrintError::ProtocolError("RTSPS control read timed out".to_owned()))?
+}
+
 async fn read_rtsp_response<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     io_timeout: Duration,
 ) -> Result<RtspResponse, PrintError> {
+    skip_pre_response_interleaved_frames(reader, io_timeout).await?;
     let status_line =
         read_bounded_utf8_line(reader, RTSP_MAX_LINE_BYTES, io_timeout, "RTSPS").await?;
     let trimmed_status = status_line.trim_end_matches(['\r', '\n']);
@@ -743,5 +821,144 @@ mod tests {
              User-Agent: owo-print\r\n\
              Session: SESS1234\r\n\r\n"
         );
+    }
+
+    fn build_sample_rtcp_interleaved_frame() -> Vec<u8> {
+        // Real Bambu H2C LIVE555 RTCP SR packet: channel 1, 44 bytes (0x002c), starts with 0x80 0xC8.
+        let mut frame = Vec::with_capacity(4 + 44);
+        frame.extend_from_slice(b"$\x01\x00,");
+        let mut payload = vec![0xAAu8; 44];
+        payload[0] = 0x80;
+        payload[1] = 0xC8;
+        payload[2] = 0x00;
+        payload[3] = 0x06;
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    #[tokio::test]
+    async fn read_rtsp_response_skips_pre_response_interleaved_rtcp_and_crlf()
+    -> Result<(), PrintError> {
+        let mut wire = build_sample_rtcp_interleaved_frame();
+        // Zero-length interleaved frame and leading CRLF before RTSP status line.
+        wire.extend_from_slice(b"$\x01\x00\x00\r\n");
+        wire.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: SESS42\r\n\r\n");
+        // Trailing RTP frame must remain untouched in reader for subsequent streaming.
+        wire.extend_from_slice(b"$\x00\x00\x02\xAB\xCD");
+
+        let mut reader = BufReader::new(std::io::Cursor::new(wire));
+        let resp = read_rtsp_response(&mut reader, Duration::from_secs(1)).await?;
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.reason, "OK");
+        assert_eq!(resp.header("cseq"), Some("4"));
+        assert_eq!(resp.header("session"), Some("SESS42"));
+
+        let mut trailing = [0u8; 6];
+        reader
+            .read_exact(&mut trailing)
+            .await
+            .map_err(|err| PrintError::ProtocolError(format!("trailing read failed: {err}")))?;
+        assert_eq!(&trailing, b"$\x00\x00\x02\xAB\xCD");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_rtsp_response_enforces_pre_response_interleaved_frame_limit()
+    -> Result<(), PrintError> {
+        let rtcp = build_sample_rtcp_interleaved_frame();
+
+        // Exactly RTSP_MAX_PRE_RESPONSE_INTERLEAVED_FRAMES pre-response frames succeeds.
+        let mut at_limit = Vec::new();
+        for _ in 0..RTSP_MAX_PRE_RESPONSE_INTERLEAVED_FRAMES {
+            at_limit.extend_from_slice(&rtcp);
+        }
+        at_limit.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n");
+        let mut ok_reader = BufReader::new(std::io::Cursor::new(at_limit));
+        let resp = read_rtsp_response(&mut ok_reader, Duration::from_secs(1)).await?;
+        assert_eq!(resp.status_code, 200);
+
+        // One over the limit fails closed.
+        let mut over_limit = Vec::new();
+        for _ in 0..=RTSP_MAX_PRE_RESPONSE_INTERLEAVED_FRAMES {
+            over_limit.extend_from_slice(&rtcp);
+        }
+        over_limit.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n");
+        let mut err_reader = BufReader::new(std::io::Cursor::new(over_limit));
+        let err = read_rtsp_response(&mut err_reader, Duration::from_secs(1))
+            .await
+            .err()
+            .ok_or_else(|| {
+                PrintError::ProtocolError("expected error when pre-response limit exceeded".into())
+            })?;
+        assert!(
+            matches!(err, PrintError::ProtocolError(ref m) if m.contains("interleaved")),
+            "unexpected error: {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_rtsp_response_fails_closed_on_truncated_eof_crlf_cap_and_timeout()
+    -> Result<(), PrintError> {
+        // Immediate EOF.
+        let mut eof_reader = BufReader::new(std::io::Cursor::new(Vec::<u8>::new()));
+        let eof_err = read_rtsp_response(&mut eof_reader, Duration::from_secs(1))
+            .await
+            .err()
+            .ok_or_else(|| PrintError::ProtocolError("expected EOF error".into()))?;
+        assert!(matches!(eof_err, PrintError::ProtocolError(ref m) if m.contains("closed")));
+
+        // Truncated 4-byte interleaved header.
+        let mut trunc_hdr = BufReader::new(std::io::Cursor::new(b"$\x01".to_vec()));
+        let hdr_err = read_rtsp_response(&mut trunc_hdr, Duration::from_secs(1))
+            .await
+            .err()
+            .ok_or_else(|| PrintError::ProtocolError("expected truncated header error".into()))?;
+        assert!(
+            matches!(hdr_err, PrintError::ProtocolError(ref m) if m.contains("interleaved header")),
+            "unexpected truncated header error: {hdr_err:?}"
+        );
+
+        // Truncated interleaved payload.
+        let mut trunc_body = BufReader::new(std::io::Cursor::new(b"$\x01\x00\x0A\x80\xC8".to_vec()));
+        let body_err = read_rtsp_response(&mut trunc_body, Duration::from_secs(1))
+            .await
+            .err()
+            .ok_or_else(|| PrintError::ProtocolError("expected truncated payload error".into()))?;
+        assert!(
+            matches!(body_err, PrintError::ProtocolError(ref m) if m.contains("interleaved payload")),
+            "unexpected truncated payload error: {body_err:?}"
+        );
+
+        // Excessive leading CRLF bytes (> RTSP_MAX_PRE_RESPONSE_CRLF_BYTES).
+        let mut crlf_flood = vec![b'\n'; RTSP_MAX_PRE_RESPONSE_CRLF_BYTES + 1];
+        crlf_flood.extend_from_slice(b"RTSP/1.0 200 OK\r\n\r\n");
+        let mut crlf_reader = BufReader::new(std::io::Cursor::new(crlf_flood));
+        let crlf_err = read_rtsp_response(&mut crlf_reader, Duration::from_secs(1))
+            .await
+            .err()
+            .ok_or_else(|| PrintError::ProtocolError("expected blank-byte cap error".into()))?;
+        assert!(
+            matches!(crlf_err, PrintError::ProtocolError(ref m) if m.contains("blank bytes")),
+            "unexpected crlf cap error: {crlf_err:?}"
+        );
+
+        // Stalled server during pre-response interleaved frame times out under io_timeout.
+        let (mut writer, reader_side) = tokio::io::duplex(64);
+        writer
+            .write_all(b"$\x01\x00\x2C\x80\xC8")
+            .await
+            .map_err(|err| PrintError::ProtocolError(format!("duplex write failed: {err}")))?;
+        let mut stalled_reader = BufReader::new(reader_side);
+        let timeout_err = read_rtsp_response(&mut stalled_reader, Duration::from_millis(50))
+            .await
+            .err()
+            .ok_or_else(|| PrintError::ProtocolError("expected timeout error".into()))?;
+        assert!(
+            matches!(timeout_err, PrintError::ProtocolError(ref m) if m.contains("timed out")),
+            "unexpected timeout error: {timeout_err:?}"
+        );
+        drop(writer);
+        Ok(())
     }
 }

@@ -689,6 +689,7 @@ mod rtsps_loopback {
         acceptor: TlsAcceptor,
         session_header: &'static str,
         stall_after_play: bool,
+        pre_play_bytes: Vec<u8>,
     ) -> TestResult<(u16, mpsc::Receiver<String>, tokio::task::JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -726,6 +727,13 @@ mod rtsps_loopback {
                     ),
                     _ => format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n"),
                 };
+                if method == "PLAY"
+                    && !pre_play_bytes.is_empty()
+                    && (reader.get_mut().write_all(&pre_play_bytes).await.is_err()
+                        || reader.get_mut().flush().await.is_err())
+                {
+                    return;
+                }
                 if reader.get_mut().write_all(resp.as_bytes()).await.is_err()
                     || reader.get_mut().flush().await.is_err()
                 {
@@ -779,7 +787,7 @@ mod rtsps_loopback {
         let tls = generate_loopback_tls()?;
         // timeout=2 => keepalive interval = 1s
         let (port, mut methods, server_task) =
-            spawn_mock_rtsps_server(tls.acceptor, "SESS42;timeout=2", false).await?;
+            spawn_mock_rtsps_server(tls.acceptor, "SESS42;timeout=2", false, Vec::new()).await?;
 
         let guard = LanGuard::allow_loopback_for_tests();
         let addr = guard.parse_socket_addr(&format!("127.0.0.1:{port}"))?;
@@ -848,7 +856,7 @@ mod rtsps_loopback {
     async fn rtsps_client_enforces_stall_timeout_and_sends_teardown() -> TestResult {
         let tls = generate_loopback_tls()?;
         let (port, mut methods, server_task) =
-            spawn_mock_rtsps_server(tls.acceptor, "STALL99;timeout=60", true).await?;
+            spawn_mock_rtsps_server(tls.acceptor, "STALL99;timeout=60", true, Vec::new()).await?;
 
         let guard = LanGuard::allow_loopback_for_tests();
         let addr = guard.parse_socket_addr(&format!("127.0.0.1:{port}"))?;
@@ -888,6 +896,61 @@ mod rtsps_loopback {
         }
         assert!(saw_teardown, "expected TEARDOWN after stall timeout");
 
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rtsps_client_skips_interleaved_rtcp_frame_before_play_response() -> TestResult {
+        let tls = generate_loopback_tls()?;
+        // Real Bambu Lab H2C LIVE555 sends a 44-byte binary RTCP frame ($\x01\x00, + 0x80 0xC8...)
+        // before PLAY's RTSP/1.0 200 OK.
+        let mut rtcp_frame = Vec::with_capacity(4 + 44);
+        rtcp_frame.extend_from_slice(b"$\x01\x00,");
+        let mut rtcp_payload = vec![0xAAu8; 44];
+        rtcp_payload[0] = 0x80;
+        rtcp_payload[1] = 0xC8;
+        rtcp_payload[2] = 0x00;
+        rtcp_payload[3] = 0x06;
+        rtcp_frame.extend_from_slice(&rtcp_payload);
+
+        let (port, mut methods, server_task) =
+            spawn_mock_rtsps_server(tls.acceptor, "H2CLIVE;timeout=60", false, rtcp_frame).await?;
+
+        let guard = LanGuard::allow_loopback_for_tests();
+        let addr = guard.parse_socket_addr(&format!("127.0.0.1:{port}"))?;
+        let mut cfg = BambuCameraConfig::new(
+            addr,
+            TEST_SERIAL,
+            PrinterModel::H2C,
+            CameraProtocol::Rtsps322,
+            Some(tls.cert_sha256),
+        )?;
+        cfg.decoder_mode = RtspsDecoderMode::RawAnnexB;
+        cfg.stream_read_timeout = Duration::from_secs(3);
+
+        let streamer = BambuCameraStreamer::new(cfg, test_credentials()?)?;
+        let mut stream = streamer.start_stream().await?;
+
+        let mut handshake = Vec::new();
+        for _ in 0..4 {
+            if let Some(m) = timeout(Duration::from_secs(2), methods.recv()).await? {
+                handshake.push(m);
+            }
+        }
+        assert_eq!(handshake, vec!["OPTIONS", "DESCRIBE", "SETUP", "PLAY"]);
+
+        let frame = timeout(Duration::from_secs(2), stream.recv())
+            .await?
+            .ok_or("expected decoded H.264 Annex-B frame after PLAY")??;
+        assert_eq!(frame.format, CameraFrameFormat::H264AnnexB);
+        assert!(
+            frame.bytes.starts_with(&[0x00, 0x00, 0x00, 0x01, 0x65]),
+            "expected Annex-B IDR NALU payload, got {:?}",
+            &frame.bytes[..frame.bytes.len().min(8)]
+        );
+
+        drop(stream);
         server_task.abort();
         Ok(())
     }
